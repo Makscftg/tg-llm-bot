@@ -3,7 +3,9 @@ import { handleUpdate } from './bot'
 import { ADMIN_ONLY_COMMANDS, BOT_COMMANDS } from './commands'
 import { adminId } from './access'
 import { getProviders } from './providers'
-import { resolveApiKey } from './store'
+import { getCurrentDialog, loadUser, modelSupportsVision, resolveApiKey, visionModels } from './store'
+import { completeChat, humanizeLlmError } from './llm'
+import { TEST_IMAGE } from './testimage'
 
 const json = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data, null, 2), {
@@ -116,6 +118,87 @@ export default {
         })
       } catch (e) {
         return json({ ok: false, provider, error: String(e), ms: Date.now() - t0 }, 502)
+      }
+    }
+
+    /**
+     * Состояние пользователя и способности выбранной модели:
+     *   /debug/state?secret=...&chat=<chatId>
+     */
+    if (request.method === 'GET' && url.pathname === '/debug/state') {
+      if (!env.WEBHOOK_SECRET || url.searchParams.get('secret') !== env.WEBHOOK_SECRET) {
+        return json({ ok: false, error: 'forbidden' }, 403)
+      }
+      const chat = Number(url.searchParams.get('chat'))
+      if (!Number.isFinite(chat)) return json({ ok: false, error: 'chat required' }, 400)
+
+      const user = await loadUser(env, chat)
+      const def = getProviders(env)[user.provider]
+      const model = user.models[user.provider] || def?.defaultModel || ''
+      const { dialog } = await getCurrentDialog(env, chat)
+
+      return json({
+        ok: true,
+        provider: user.provider,
+        model,
+        vision: await modelSupportsVision(env, user.provider, model),
+        visionModels: await visionModels(env, user.provider),
+        thinking: user.thinking ?? 'off',
+        limits: { maxOut: user.maxOut, maxCtx: user.maxCtx, big: user.big ?? false },
+        budgets: user.thinkBudgets ?? null,
+        dialog: { id: dialog.id, title: dialog.title, messages: dialog.messages.length },
+      })
+    }
+
+    /**
+     * Проверка зрения из самого воркера: отправляет встроенную тестовую
+     * картинку (красный квадрат, синий круг, «TEST 42») и возвращает ответ.
+     *   /debug/vision?secret=...&provider=nvidia&model=...
+     */
+    if (request.method === 'GET' && url.pathname === '/debug/vision') {
+      if (!env.WEBHOOK_SECRET || url.searchParams.get('secret') !== env.WEBHOOK_SECRET) {
+        return json({ ok: false, error: 'forbidden' }, 403)
+      }
+      const provider = url.searchParams.get('provider') || 'nvidia'
+      const providers = getProviders(env)
+      const def = providers[provider]
+      if (!def) return json({ ok: false, error: 'unknown provider' }, 400)
+
+      const model = url.searchParams.get('model') || def.defaultModel
+      const key = await resolveApiKey(env, provider)
+      if (!key) return json({ ok: false, error: 'no key' }, 400)
+
+      const t0 = Date.now()
+      try {
+        const res = await completeChat({
+          baseUrl: def.baseUrl,
+          apiKey: key,
+          model,
+          maxTokens: 400,
+          extraBody: { chat_template_kwargs: { enable_thinking: false } },
+          messages: [
+            {
+              role: 'user',
+              content: [
+                { type: 'text', text: 'Опиши: фигуры, цвета и текст на картинке. Кратко.' },
+                { type: 'image_url', image_url: { url: TEST_IMAGE } },
+              ],
+            },
+          ],
+          signal: AbortSignal.timeout(90_000),
+        })
+        return json({
+          ok: true,
+          provider,
+          model,
+          ms: Date.now() - t0,
+          imageKB: Math.round((TEST_IMAGE.length * 3) / 4 / 1024),
+          finish: res.finishReason,
+          usage: res.usage,
+          answer: res.text,
+        })
+      } catch (e) {
+        return json({ ok: false, model, error: humanizeLlmError(e), ms: Date.now() - t0 }, 502)
       }
     }
 

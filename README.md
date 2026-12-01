@@ -22,10 +22,14 @@
 
 ## Провайдеры «из коробки»
 
-| id | Провайдер | Base URL |
-|---|---|---|
-| `packet` | packet.ai | `https://api.packet.ai/v1` |
-| `nvidia` | NVIDIA NIM | `https://integrate.api.nvidia.com/v1` |
+| id | Провайдер | Base URL | По умолчанию |
+|---|---|---|---|
+| `packet` | packet.ai | `https://api.packet.ai/v1` | |
+| `nvidia` | NVIDIA NIM | `https://integrate.api.nvidia.com/v1` | ✅ |
+
+`nvidia` выбран по умолчанию: у него работает vision (`nvidia/nemotron-3.5-super-vl-120b-a12b`),
+а packet.ai периодически отдаёт `403` на запросы с IP-пулов Cloudflare.
+Переключение в чате — `/provider`.
 
 ## Как это работает
 
@@ -262,8 +266,14 @@ ALLOWED_USERS = ""            # статический список дополн
 
 ## Диагностика
 
-`GET /debug/runner?chat=<id>&secret=<WEBHOOK_SECRET>` — что сейчас генерируется
-и сколько задач в очереди.
+Все эндпоинты требуют `secret=<WEBHOOK_SECRET>`:
+
+| Запрос | Что показывает |
+|---|---|
+| `/debug/state?chat=<id>` | провайдер, модель, зрение, лимиты, текущий диалог |
+| `/debug/provider?provider=nvidia` | доступность API из воркера, статус, cf-ray |
+| `/debug/vision?provider=nvidia` | картинка → модель → ответ (полный круг) |
+| `/debug/runner?chat=<id>` | очередь генерации |
 
 ## Установка
 

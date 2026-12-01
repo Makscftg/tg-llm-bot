@@ -31,10 +31,21 @@ export function getProviders(env: Env): Record<string, ProviderDef> {
       label: 'NVIDIA NIM',
       baseUrl: (env.NVIDIA_BASE_URL || 'https://integrate.api.nvidia.com/v1').replace(/\/+$/, ''),
       keyEnv: 'NVIDIA_API_KEY',
-      defaultModel: env.NVIDIA_DEFAULT_MODEL || 'meta/llama-3.3-70b-instruct',
+      // vision + tools + размышления; бесплатна в пределах 40 запросов/мин
+      defaultModel: env.NVIDIA_DEFAULT_MODEL || 'nvidia/nemotron-3.5-super-vl-120b-a12b',
       freeHints: [],
     },
   }
+}
+
+/**
+ * Каталог NVIDIA смешивает чат-модели со служебными (embedding, safety,
+ * детекторы). В /model их показывать бессмысленно — они не отвечают текстом.
+ */
+export function isChatModel(modelId: string): boolean {
+  const id = modelId.toLowerCase()
+  const service = /(embed|rerank|guard|safety|moderat|detector|calibration|gliner|nvclip|nemoguard|riva-translate|topic-control|pii)/i
+  return !service.test(id)
 }
 
 /**

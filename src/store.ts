@@ -1,5 +1,5 @@
 import type { Dialog, DialogMeta, Env, ThinkLevel, UserState } from './types'
-import { getProviders, visionByName } from './providers'
+import { getProviders, isChatModel, visionByName } from './providers'
 import { open, seal } from './crypto'
 
 const DIALOG_TTL = 60 * 60 * 24 * 30 // месяц простоя — диалог забыт
@@ -374,7 +374,9 @@ export async function modelSupportsVision(env: Env, provider: string, model: str
 export async function visionModels(env: Env, provider: string): Promise<string[]> {
   const cache = await getModelCacheFull(env, provider)
   if (!cache) return []
-  return cache.ids.filter((id) => cache.vision[id] === true || visionByName(id) === true)
+  return cache.ids.filter(
+    (id) => isChatModel(id) && (cache.vision[id] === true || visionByName(id) === true),
+  )
 }
 
 /* ---------- картинки из сообщений ---------- */

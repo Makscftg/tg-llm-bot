@@ -11,7 +11,9 @@ enabled = true
 
 [vars]
 # Провайдер по умолчанию: packet | nvidia
-DEFAULT_PROVIDER = "packet"
+# nvidia выбран потому, что packet.ai периодически отвечает 403 на запросы
+# с IP-пулов Cloudflare. Переключение в чате: /provider
+DEFAULT_PROVIDER = "nvidia"
 
 # Админ бота: числовой Telegram ID. Узнать: напишите боту /whoami.
 # Пока пусто — можно задать ADMIN_USERNAME, но ID надёжнее.

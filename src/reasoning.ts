@@ -26,10 +26,11 @@ export function reasoningKnob(provider: string, model: string): ReasoningKnob {
 
   if (provider === 'nvidia') {
     // DeepSeek-R1 на NIM думает всегда, параметров выключения нет
-    if (/deepseek-r1|reasoning/i.test(model)) {
+    if (/deepseek-r1/i.test(model)) {
       return { kind: 'none', note: 'эта модель думает всегда, уровень не настраивается' }
     }
-    if (/gpt-oss|nemotron/i.test(model)) return { kind: 'effort' }
+    // Проверено на nemotron-3.5: enable_thinking и thinking_budget работают
+    if (/nemotron|gpt-oss/i.test(model)) return { kind: 'chat_template' }
     return { kind: 'none' }
   }
 

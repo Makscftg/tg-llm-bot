@@ -2,7 +2,7 @@ import type { Env, TgMessage } from './types'
 import { deleteMessage, editMessage, sendMessage } from './tg'
 import { getProviders, isFreeModel } from './providers'
 import { fetchModels, humanizeLlmError } from './llm'
-import { visionByName } from './providers'
+import { isChatModel, visionByName } from './providers'
 import { adminId, approveUser, isAdmin, listAccess, removeUser, rejectUser } from './access'
 import {
   resolveLimits,
@@ -908,8 +908,9 @@ async function loadModelIds(env: Env, provider: string, force = false): Promise<
   if (!def) throw new Error('неизвестный провайдер')
   if (!key) throw new Error('нет ключа')
   const res = await fetchModels(def.baseUrl, key, AbortSignal.timeout(12_000))
-  if (res.ids.length > 0) await saveModelCache(env, provider, res.ids, res.tools, res.vision)
-  return res.ids
+  const chat = res.ids.filter(isChatModel)
+  if (chat.length > 0) await saveModelCache(env, provider, chat, res.tools, res.vision)
+  return chat
 }
 
 export async function showModels(
@@ -931,7 +932,9 @@ export async function showModels(
 
   const user = await loadUser(env, chatId)
   const def = getProviders(env)[provider]
-  const filtered = filter ? all.filter((id) => id.toLowerCase().includes(filter.toLowerCase())) : all
+  const filtered = filter
+    ? all.filter((id) => id.toLowerCase().includes(filter.toLowerCase()))
+    : all.filter(isChatModel)
 
   if (filtered.length === 0) {
     await sendMessage(env, chatId, `По фильтру «${filter}» ничего не найдено. Всего моделей: ${all.length}.`)
@@ -1050,7 +1053,8 @@ async function handlePing(ctx: CommandContext, args: string): Promise<void> {
   try {
     const res = await fetchModels(def.baseUrl, key, AbortSignal.timeout(12_000))
     const ms = Date.now() - t0
-    await saveModelCache(ctx.env, provider, res.ids, res.tools, res.vision)
+    const chat = res.ids.filter(isChatModel)
+    await saveModelCache(ctx.env, provider, chat, res.tools, res.vision)
     const withTools = Object.values(res.tools).filter(Boolean).length
     const withVision = Object.values(res.vision).filter(Boolean).length
     const notes = [
@@ -1058,7 +1062,7 @@ async function handlePing(ctx: CommandContext, args: string): Promise<void> {
       Object.keys(res.vision).length > 0 ? `vision: ${withVision}` : '',
     ].filter(Boolean)
     const tail = notes.length > 0 ? ` · ${notes.join(' · ')}` : ''
-    await sendMessage(ctx.env, ctx.chatId, `✅ ${def.label} · ${ms} мс · моделей: ${res.ids.length}${tail}`)
+    await sendMessage(ctx.env, ctx.chatId, `✅ ${def.label} · ${ms} мс · моделей: ${chat.length}${tail}`)
   } catch (e) {
     const ms = Date.now() - t0
     await sendMessage(ctx.env, ctx.chatId, `❌ ${def.label} · ${ms} мс\n${humanizeLlmError(e)}`)

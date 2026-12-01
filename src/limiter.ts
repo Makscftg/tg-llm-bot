@@ -52,7 +52,7 @@ export class Limiter {
 }
 
 export function limiterInterval(provider: string): number {
-  // NVIDIA: 40 запросов/мин → 1.5 с для запаса
-  if (provider === 'nvidia') return 1500
+  // NVIDIA: 40 запросов/мин. 1.6 с = 37.5/мин — запас на сегменты и повторы
+  if (provider === 'nvidia') return 1600
   return 0
 }
