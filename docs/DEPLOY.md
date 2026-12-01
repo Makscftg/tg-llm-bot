@@ -130,6 +130,34 @@ https://tg-llm-bot.<ваш-поддомен>.workers.dev/setup?secret=<WEBHOOK_S
 
 После этого каждый push в `main` будет проверять типы и деплоить.
 
+### Типичная ошибка CI
+
+```
+In a non-interactive environment, it's necessary to set a
+CLOUDFLARE_API_TOKEN environment variable for wrangler to work
+```
+
+Значит секрета нет (или имя другое). В CI нет браузера, поэтому OAuth-вход
+невозможен — нужен именно API-токен.
+
+Проверить, какие секреты заданы:
+
+```bash
+curl -H "Authorization: Bearer $GITHUB_TOKEN" \
+  https://api.github.com/repos/<owner>/<repo>/actions/secrets
+```
+
+Добавить секрет из терминала:
+
+```bash
+npm i -D libsodium-wrappers
+GITHUB_TOKEN=<gh-токен> node scripts/gh-secret.mjs CLOUDFLARE_ACCOUNT_ID <account-id>
+GITHUB_TOKEN=<gh-токен> node scripts/gh-secret.mjs CLOUDFLARE_API_TOKEN <cf-токен>
+```
+
+Права токена: Account → Workers Scripts → Edit, Account → Workers KV
+Storage → Edit, Account → Account Settings → Read.
+
 ## Локальная разработка
 
 ```bash

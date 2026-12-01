@@ -241,11 +241,54 @@ export async function downloadTelegramFile(
       return { error: `файл больше ${Math.round(maxBytes / 1024 / 1024)} МБ` }
     }
 
-    const mime = res.headers.get('content-type')?.split(';')[0] || guessMime(info.file_path)
+    // Telegram отдаёт application/octet-stream — доверять заголовку нельзя.
+    // Формат определяем по сигнатуре файла, иначе vision-API отвечает 422.
+    const fromHeader = res.headers.get('content-type')?.split(';')[0] ?? ''
+    const mime = fromHeader.startsWith('image/') ? fromHeader : sniffMime(buf) ?? guessMime(info.file_path)
+
     return { dataUrl: `data:${mime};base64,${base64(buf)}`, mime, size: buf.byteLength }
   } catch (e) {
     return { error: e instanceof Error ? e.message : String(e) }
   }
+}
+
+/** Формат по magic bytes. */
+export function sniffMime(bytes: Uint8Array): string | null {
+  if (bytes.length < 12) return null
+
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg'
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png'
+  if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) return 'image/gif'
+
+  const riff = String.fromCharCode(...bytes.slice(0, 4))
+  const webp = String.fromCharCode(...bytes.slice(8, 12))
+  if (riff === 'RIFF' && webp === 'WEBP') return 'image/webp'
+
+  const brand = String.fromCharCode(...bytes.slice(4, 12))
+  if (brand.startsWith('ftyp') && /heic|heix|mif1|msf1/.test(brand.slice(4))) return 'image/heic'
+
+  return null
+}
+
+/**
+ * Приводит сохранённый data URL к картинке: старые записи могли попасть
+ * в KV с application/octet-stream.
+ */
+export function normalizeImageDataUrl(dataUrl: string): string {
+  const m = /^data:([^;,]+);base64,(.+)$/s.exec(dataUrl)
+  if (!m) return dataUrl
+
+  const [, mime, payload] = m
+  if (mime!.startsWith('image/')) return dataUrl
+
+  try {
+    const bytes = Uint8Array.from(atob(payload!.slice(0, 64)), (c) => c.charCodeAt(0))
+    const sniffed = sniffMime(bytes)
+    if (sniffed) return `data:${sniffed};base64,${payload}`
+  } catch {
+    /* оставляем как есть */
+  }
+  return dataUrl
 }
 
 function guessMime(path: string): string {

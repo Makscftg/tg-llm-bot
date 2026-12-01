@@ -22,6 +22,19 @@ jobs:
 
       - run: npm ci
 
+      - name: Проверка секретов
+        run: |
+          if [ -z "${{ secrets.CLOUDFLARE_API_TOKEN }}" ]; then
+            echo "::error::Не задан секрет CLOUDFLARE_API_TOKEN."
+            echo "Settings → Secrets and variables → Actions → New repository secret"
+            echo "Имя: CLOUDFLARE_API_TOKEN, значение — токен с правами Workers Scripts:Edit и Workers KV Storage:Edit"
+            exit 1
+          fi
+          if [ -z "${{ secrets.CLOUDFLARE_ACCOUNT_ID }}" ]; then
+            echo "::error::Не задан секрет CLOUDFLARE_ACCOUNT_ID."
+            exit 1
+          fi
+
       - name: Typecheck
         run: npm run typecheck
 

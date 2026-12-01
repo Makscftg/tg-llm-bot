@@ -210,6 +210,20 @@ async function handleImage(
     return
   }
 
+  if (!downloaded.mime.startsWith('image/')) {
+    await sendMessage(
+      env,
+      chatId,
+      [
+        '🖼 Не удалось распознать формат файла — отправляю как изображение не могу.',
+        '',
+        'Поддерживаются JPEG, PNG, WebP и GIF.',
+        'Попробуйте отправить фото «как фото», а не «как файл».',
+      ].join('\n'),
+    )
+    return
+  }
+
   const imageId = await saveImage(env, chatId, downloaded.dataUrl)
   const admin = isAdmin(env, userId)
   const limits = resolveLimits(env, user, admin)

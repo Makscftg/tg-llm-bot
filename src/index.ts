@@ -3,9 +3,17 @@ import { handleUpdate } from './bot'
 import { ADMIN_ONLY_COMMANDS, BOT_COMMANDS } from './commands'
 import { adminId } from './access'
 import { getProviders } from './providers'
-import { getCurrentDialog, loadUser, modelSupportsVision, resolveApiKey, visionModels } from './store'
+import {
+  getCurrentDialog,
+  loadImage,
+  loadUser,
+  modelSupportsVision,
+  resolveApiKey,
+  visionModels,
+} from './store'
 import { completeChat, humanizeLlmError } from './llm'
 import { TEST_IMAGE } from './testimage'
+import { normalizeImageDataUrl } from './tg'
 import { fetchPage, isHtml } from './webtools'
 import { extractReadable } from './extract'
 
@@ -233,6 +241,16 @@ export default {
       const key = await resolveApiKey(env, provider)
       if (!key) return json({ ok: false, error: 'no key' }, 400)
 
+      // если передан key=<id>, берём картинку из KV пользователя (для проверки реальных фото)
+      const imgId = url.searchParams.get('key')
+      const chatForImg = Number(url.searchParams.get('chat') ?? '0')
+      let imageUrl = TEST_IMAGE
+      if (imgId && Number.isFinite(chatForImg) && chatForImg > 0) {
+        const stored = await loadImage(env, chatForImg, imgId)
+        if (!stored) return json({ ok: false, error: 'image not found in KV' }, 404)
+        imageUrl = normalizeImageDataUrl(stored)
+      }
+
       const t0 = Date.now()
       try {
         const res = await completeChat({
@@ -246,7 +264,7 @@ export default {
               role: 'user',
               content: [
                 { type: 'text', text: 'Опиши: фигуры, цвета и текст на картинке. Кратко.' },
-                { type: 'image_url', image_url: { url: TEST_IMAGE } },
+                { type: 'image_url', image_url: { url: imageUrl } },
               ],
             },
           ],
@@ -257,7 +275,8 @@ export default {
           provider,
           model,
           ms: Date.now() - t0,
-          imageKB: Math.round((TEST_IMAGE.length * 3) / 4 / 1024),
+          imageKB: Math.round((imageUrl.length * 3) / 4 / 1024),
+          imageMime: imageUrl.slice(5, imageUrl.indexOf(';')),
           finish: res.finishReason,
           usage: res.usage,
           answer: res.text,

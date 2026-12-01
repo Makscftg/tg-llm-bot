@@ -2,7 +2,15 @@ import type { ApiMessage, ChatMsg, ChatResult, ContentPart, Env, ThinkLevel } fr
 import { loadDialog, loadImage, resolveApiKey, saveDialog, titleFrom } from './store'
 import { getProviders } from './providers'
 import { streamChat, completeChat, humanizeLlmError } from './llm'
-import { deleteMessage, editMessage, sendMessage, sendPlain, sendTyping, sendDocument } from './tg'
+import {
+  deleteMessage,
+  editMessage,
+  normalizeImageDataUrl,
+  sendMessage,
+  sendPlain,
+  sendTyping,
+  sendDocument,
+} from './tg'
 import { planDelivery, fileSafe, timestamp, humanSize, SINGLE_LIMIT } from './deliver'
 import { reasoningParams, type ThinkBudgets } from './reasoning'
 import { charsForTokens } from './limits'
@@ -625,7 +633,7 @@ export class ChatRunner {
 
     for (const id of ids) {
       const dataUrl = await loadImage(this.env, chatId, id)
-      if (dataUrl) parts.push({ type: 'image_url', image_url: { url: dataUrl } })
+      if (dataUrl) parts.push({ type: 'image_url', image_url: { url: normalizeImageDataUrl(dataUrl) } })
     }
 
     // если картинки не нашлись (истёк TTL) — остаётся хотя бы текст
