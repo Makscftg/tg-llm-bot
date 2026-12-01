@@ -1,5 +1,5 @@
-import type { ApiMessage, ChatMsg, ChatResult, Env, ThinkLevel } from './types'
-import { loadDialog, resolveApiKey, saveDialog, titleFrom } from './store'
+import type { ApiMessage, ChatMsg, ChatResult, ContentPart, Env, ThinkLevel } from './types'
+import { loadDialog, loadImage, resolveApiKey, saveDialog, titleFrom } from './store'
 import { getProviders } from './providers'
 import { streamChat, completeChat, humanizeLlmError } from './llm'
 import { deleteMessage, editMessage, sendMessage, sendPlain, sendTyping, sendDocument } from './tg'
@@ -20,6 +20,8 @@ const SEGMENT_TOKENS = 8_192
 const PREVIEW_EVERY_MS = 3_000
 const MAX_PREVIEW_EDITS = 18
 const MAX_TOOL_ROUNDS = 3
+/** Сколько последних сообщений с картинками передавать повторно */
+const MAX_IMAGE_MESSAGES = 2
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
 /** 1 секунда / 2–4 секунды / 5 секунд */
@@ -49,6 +51,8 @@ export interface Job {
   updateId: number
   dialogId: string
   text: string
+  /** Картинки текущего сообщения (id в KV) */
+  images?: string[]
   /** Снимок истории диалога на момент постановки в очередь */
   history: ChatMsg[]
   /** Ручные бюджеты размышлений (админ) */
@@ -81,6 +85,8 @@ export interface EnqueueInput {
   updateId: number
   dialogId: string
   text: string
+  /** Картинки текущего сообщения (id в KV) */
+  images?: string[]
   /** Снимок истории диалога на момент постановки в очередь */
   history: ChatMsg[]
   /** Ручные бюджеты размышлений (админ) */
@@ -163,6 +169,7 @@ export class ChatRunner {
       updateId: input.updateId,
       dialogId: input.dialogId,
       text: input.text,
+      images: input.images,
       history: input.history,
       thinkBudgets: input.thinkBudgets,
       provider: input.provider,
@@ -384,7 +391,7 @@ export class ChatRunner {
         baseUrl: def.baseUrl,
         apiKey,
         model: job.model,
-        messages: this.buildMessages(job, system),
+        messages: await this.buildMessages(job, system),
         tools: toolSpecs(),
         maxTokens: segmentTokens,
         extraBody,
@@ -411,7 +418,7 @@ export class ChatRunner {
       baseUrl: def.baseUrl,
       apiKey,
       model: job.model,
-      messages: this.buildMessages(job, system),
+      messages: await this.buildMessages(job, system),
       maxTokens: segmentTokens,
       extraBody,
       signal: controller.signal,
@@ -480,13 +487,37 @@ export class ChatRunner {
     return `${head}\n\n⏳ … ${full.length.toLocaleString('ru-RU')} символов`
   }
 
-  private buildMessages(job: Job, system: string | null): ApiMessage[] {
+  /**
+   * Собирает сообщения для API. Картинки подтягиваются из KV и разворачиваются
+   * в мультимодальный content. Всего не больше MAX_IMAGES, чтобы запрос не
+   * раздулся: у vision-моделей каждый снимок стоит токенов.
+   */
+  private async buildMessages(job: Job, system: string | null): Promise<ApiMessage[]> {
     const messages: ApiMessage[] = []
     if (system) messages.push({ role: 'system', content: system })
 
-    for (const m of job.history) messages.push({ role: m.role, content: m.content })
+    const withImages = job.history.filter((m) => m.role === 'user' && (m.images?.length ?? 0) > 0)
+    const keep = new Set(withImages.slice(-MAX_IMAGE_MESSAGES).map((m) => m.ts))
 
-    messages.push({ role: 'user', content: job.text })
+    for (const m of job.history) {
+      if (m.role === 'user' && (m.images?.length ?? 0) > 0) {
+        if (!keep.has(m.ts)) {
+          messages.push({ role: 'user', content: `${m.content}\n\n[изображение больше не передаётся]` })
+          continue
+        }
+        const parts = await this.loadImageParts(job.chatId, m.images!, m.content)
+        messages.push({ role: 'user', content: parts })
+        continue
+      }
+      messages.push({ role: m.role, content: m.content })
+    }
+
+    if (job.images?.length) {
+      const parts = await this.loadImageParts(job.chatId, job.images, job.text)
+      messages.push({ role: 'user', content: parts })
+    } else {
+      messages.push({ role: 'user', content: job.text })
+    }
 
     if (job.textSoFar.length > 0) {
       const tail = job.textSoFar.slice(-6_000)
@@ -495,6 +526,20 @@ export class ChatRunner {
     }
 
     return messages
+  }
+
+  private async loadImageParts(chatId: number, ids: string[], text: string): Promise<ContentPart[]> {
+    const parts: ContentPart[] = []
+    if (text.trim()) parts.push({ type: 'text', text })
+
+    for (const id of ids) {
+      const dataUrl = await loadImage(this.env, chatId, id)
+      if (dataUrl) parts.push({ type: 'image_url', image_url: { url: dataUrl } })
+    }
+
+    // если картинки не нашлись (истёк TTL) — остаётся хотя бы текст
+    if (parts.length === 0) parts.push({ type: 'text', text: text || '[изображение]' })
+    return parts
   }
 
   private addUsage(job: Job, res: ChatResult): void {
@@ -537,7 +582,12 @@ export class ChatRunner {
     if (dialog) {
       const now = Date.now()
       const first = dialog.messages.length === 0
-      dialog.messages.push({ role: 'user', content: job.text, ts: now })
+      dialog.messages.push({
+        role: 'user',
+        content: job.text,
+        ts: now,
+        ...(job.images?.length ? { images: job.images } : {}),
+      })
       dialog.messages.push({ role: 'assistant', content: answer, ts: now })
       dialog.messages = this.trimByTokens(dialog.messages, job.maxCtx)
       const recent = dialog.recentUpdateIds ?? []

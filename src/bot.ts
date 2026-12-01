@@ -1,9 +1,17 @@
 import type { ChatMsg, Env, TgCallbackQuery, TgMessage, TgUpdate, TgUser, ThinkLevel } from './types'
-import { answerCallback, deleteMessage, editMessage, sendMessage, sendTyping } from './tg'
+import { answerCallback, deleteMessage, downloadTelegramFile, editMessage, sendMessage, sendTyping } from './tg'
 import { applyModel, applyProvider, deleteDialogByCallback, handleCommand, showChats, showModels, switchByCallback } from './commands'
 import { getProviders } from './providers'
 import { resolveLimits, charsForTokens } from './limits'
-import { getCurrentDialog, loadUser, resolveApiKey, saveUser } from './store'
+import {
+  getCurrentDialog,
+  loadUser,
+  modelSupportsVision,
+  resolveApiKey,
+  saveImage,
+  saveUser,
+  visionModels,
+} from './store'
 import {
   adminConfigured,
   approveUser,
@@ -112,13 +120,28 @@ async function route(update: TgUpdate, env: Env): Promise<void> {
 
 /* ------------------------------ сообщения ------------------------------ */
 
+const IMAGE_MIME = /^image\/(jpeg|png|webp|gif|heic)$/i
+
 async function handleMessage(update: TgUpdate, msg: TgMessage, env: Env): Promise<void> {
   const chatId = msg.chat.id
   const userId = msg.from?.id ?? 0
   const text = (msg.text ?? '').trim()
 
+  // Картинка: photo (Telegram уже сжал) или документ с image/*
+  const photo = msg.photo?.[msg.photo.length - 1]
+  const doc = msg.document && IMAGE_MIME.test(msg.document.mime_type ?? '') ? msg.document : undefined
+  const image = photo ? { fileId: photo.file_id, size: photo.file_size } : doc ? { fileId: doc.file_id, size: doc.file_size } : undefined
+
+  if (image) {
+    const caption = (msg.caption ?? '').trim()
+    // команды под подписью к фото не обрабатываем: это запрос про картинку
+    await handleImage(update, msg, env, image.fileId, caption || 'Что на этом изображении? Опиши подробно.')
+    return
+  }
+
   if (!text) {
-    await sendMessage(env, chatId, 'Пока понимаю только текст. Голос, картинки и файлы — в следующей версии.')
+    const hint = msg.document ? '\nПонимаю картинки (jpeg, png, webp). Файлы и голос — позже.' : ''
+    await sendMessage(env, chatId, `Пока понимаю текст и картинки.${hint}`)
     return
   }
 
@@ -129,6 +152,98 @@ async function handleMessage(update: TgUpdate, msg: TgMessage, env: Env): Promis
   }
 
   await chat(update, msg, text, env)
+}
+
+/**
+ * Картинки. Главное: сначала проверяем, умеет ли выбранная модель их смотреть.
+ * packet.ai принимает image_url даже для текстовых моделей и НЕ падает —
+ * модель просто выдумывает содержимое. Поэтому проверка обязательна.
+ */
+async function handleImage(
+  update: TgUpdate,
+  msg: TgMessage,
+  env: Env,
+  fileId: string,
+  question: string,
+): Promise<void> {
+  const chatId = msg.chat.id
+  const userId = msg.from?.id ?? 0
+  const { user, dialog } = await getCurrentDialog(env, chatId)
+
+  if ((dialog.recentUpdateIds ?? []).includes(update.update_id)) return
+
+  const def = getProviders(env)[user.provider]
+  if (!def) {
+    await sendMessage(env, chatId, 'Провайдер не настроен. Откройте /provider.')
+    return
+  }
+
+  const model = user.models[user.provider] || def.defaultModel
+  const supports = await modelSupportsVision(env, user.provider, model)
+
+  if (!supports) {
+    const vision = await visionModels(env, user.provider)
+    const lines = [
+      `🖼 Модель **${model}** не умеет смотреть на картинки — она работает только с текстом.`,
+      '',
+      vision.length > 0
+        ? `Модели с поддержкой изображений у этого провайдера:\n${vision.slice(0, 8).map((m) => `• \`${m}\``).join('\n')}`
+        : `У провайдера **${def.label}** сейчас нет моделей с поддержкой изображений.`,
+      '',
+      vision.length > 0
+        ? 'Выберите одну из них: /model'
+        : 'Переключитесь на провайдера с vision-моделями: /provider',
+    ]
+    await sendMessage(env, chatId, lines.join('\n'))
+    return
+  }
+
+  const apiKey = await resolveApiKey(env, user.provider)
+  if (!apiKey) {
+    await sendMessage(env, chatId, `Ключ ${def.label} не задан.\n/key ${user.provider} <ключ>`)
+    return
+  }
+
+  const downloaded = await downloadTelegramFile(env, fileId)
+  if ('error' in downloaded) {
+    await sendMessage(env, chatId, `Не удалось получить изображение: ${downloaded.error}`)
+    return
+  }
+
+  const imageId = await saveImage(env, chatId, downloaded.dataUrl)
+  const admin = isAdmin(env, userId)
+  const limits = resolveLimits(env, user, admin)
+
+  const stub = env.RUNNER.get(env.RUNNER.idFromName(String(chatId)))
+  const res = await stub.fetch('https://runner/enqueue', {
+    method: 'POST',
+    body: JSON.stringify({
+      chatId,
+      userId,
+      updateId: update.update_id,
+      dialogId: dialog.id,
+      text: question,
+      images: [imageId],
+      imageBytes: downloaded.size,
+      history: trimByTokens(dialog.messages, limits.maxCtx),
+      thinkBudgets: user.thinkBudgets,
+      provider: user.provider,
+      model,
+      think: (user.thinking ?? 'off') as ThinkLevel,
+      maxOut: limits.maxOut,
+      maxCtx: limits.maxCtx,
+      needsConfirm: limits.needsConfirm,
+    }),
+  })
+
+  if (!res.ok) {
+    await sendMessage(env, chatId, '⏳ Очередь заполнена — дождитесь окончания текущего ответа.')
+    return
+  }
+  const body = (await res.json()) as { duplicate?: boolean }
+  if (body.duplicate) return
+
+  await sendTyping(env, chatId)
 }
 
 async function chat(update: TgUpdate, msg: TgMessage, text: string, env: Env): Promise<void> {

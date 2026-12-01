@@ -44,12 +44,31 @@ export interface TgChat {
   title?: string
 }
 
+export interface TgPhotoSize {
+  file_id: string
+  file_unique_id: string
+  width: number
+  height: number
+  file_size?: number
+}
+
+export interface TgDocument {
+  file_id: string
+  file_unique_id: string
+  file_name?: string
+  mime_type?: string
+  file_size?: number
+}
+
 export interface TgMessage {
   message_id: number
   from?: TgUser
   chat: TgChat
   date: number
   text?: string
+  caption?: string
+  photo?: TgPhotoSize[]
+  document?: TgDocument
 }
 
 export interface TgCallbackQuery {
@@ -73,6 +92,8 @@ export interface ChatMsg {
   role: Role
   content: string
   ts: number
+  /** id картинок в KV (img:<chat>:<id>) — сами данные в диалоге не хранятся */
+  images?: string[]
 }
 
 export interface UsageTotals {
@@ -156,8 +177,12 @@ export interface ToolSpec {
   }
 }
 
+export type ContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string } }
+
 export type ApiMessage =
-  | { role: 'system' | 'user'; content: string }
+  | { role: 'system' | 'user'; content: string | ContentPart[] }
   | { role: 'assistant'; content: string | null; tool_calls?: ToolCall[] }
   | { role: 'tool'; tool_call_id: string; content: string }
 

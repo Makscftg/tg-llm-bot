@@ -1,5 +1,5 @@
 import type { Dialog, DialogMeta, Env, ThinkLevel, UserState } from './types'
-import { getProviders } from './providers'
+import { getProviders, visionByName } from './providers'
 import { open, seal } from './crypto'
 
 const DIALOG_TTL = 60 * 60 * 24 * 30 // месяц простоя — диалог забыт
@@ -299,15 +299,21 @@ export interface ModelCache {
   ids: string[]
   /** model id → поддерживает ли function calling (из метаданных /v1/models) */
   tools: Record<string, boolean>
+  /** model id → принимает ли изображения */
+  vision: Record<string, boolean>
 }
 
 export async function getModelCacheFull(env: Env, provider: string): Promise<ModelCache | null> {
   const raw = await env.STATE.get(kModels(provider))
   if (!raw) return null
   try {
-    const parsed = JSON.parse(raw) as { ids?: string[]; tools?: Record<string, boolean> }
+    const parsed = JSON.parse(raw) as {
+      ids?: string[]
+      tools?: Record<string, boolean>
+      vision?: Record<string, boolean>
+    }
     if (!Array.isArray(parsed.ids)) return null
-    return { ids: parsed.ids, tools: parsed.tools ?? {} }
+    return { ids: parsed.ids, tools: parsed.tools ?? {}, vision: parsed.vision ?? {} }
   } catch {
     return null
   }
@@ -322,10 +328,72 @@ export async function saveModelCache(
   provider: string,
   ids: string[],
   tools: Record<string, boolean> = {},
+  vision: Record<string, boolean> = {},
 ): Promise<void> {
-  await env.STATE.put(kModels(provider), JSON.stringify({ ids, tools, at: Date.now() }), {
+  await env.STATE.put(kModels(provider), JSON.stringify({ ids, tools, vision, at: Date.now() }), {
     expirationTtl: MODELS_TTL,
   })
+}
+
+const kVisionOverride = (provider: string, model: string) => `vision:${provider}:${model}`
+
+/** Ручное переопределение: провайдер мог не сообщить о vision. */
+export async function setVisionOverride(
+  env: Env,
+  provider: string,
+  model: string,
+  value: boolean | null,
+): Promise<void> {
+  const key = kVisionOverride(provider, model)
+  if (value === null) await env.STATE.delete(key)
+  else await env.STATE.put(key, value ? '1' : '0')
+}
+
+export async function getVisionOverride(
+  env: Env,
+  provider: string,
+  model: string,
+): Promise<boolean | null> {
+  const raw = await env.STATE.get(kVisionOverride(provider, model))
+  if (raw === null) return null
+  return raw === '1'
+}
+
+/** Умеет ли модель смотреть на картинки. Неизвестно → false (безопаснее). */
+export async function modelSupportsVision(env: Env, provider: string, model: string): Promise<boolean> {
+  const override = await getVisionOverride(env, provider, model)
+  if (override !== null) return override
+
+  const cache = await getModelCacheFull(env, provider)
+  const known = cache?.vision[model]
+  if (typeof known === 'boolean') return known
+  return visionByName(model) === true
+}
+
+/** Модели провайдера, которые умеют картинки — для подсказки пользователю. */
+export async function visionModels(env: Env, provider: string): Promise<string[]> {
+  const cache = await getModelCacheFull(env, provider)
+  if (!cache) return []
+  return cache.ids.filter((id) => cache.vision[id] === true || visionByName(id) === true)
+}
+
+/* ---------- картинки из сообщений ---------- */
+
+const IMG_TTL = 60 * 60 * 24 * 7
+const kImage = (chatId: number | string, id: string) => `img:${chatId}:${id}`
+
+export async function saveImage(env: Env, chatId: number, dataUrl: string): Promise<string> {
+  const id = `i${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`
+  await env.STATE.put(kImage(chatId, id), dataUrl, { expirationTtl: IMG_TTL })
+  return id
+}
+
+export async function loadImage(env: Env, chatId: number, id: string): Promise<string | null> {
+  return env.STATE.get(kImage(chatId, id))
+}
+
+export async function deleteImage(env: Env, chatId: number, id: string): Promise<void> {
+  await env.STATE.delete(kImage(chatId, id))
 }
 
 /** Неизвестно — считаем, что поддерживает: иначе молча отключим навыки. */

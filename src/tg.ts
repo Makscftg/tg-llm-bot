@@ -212,6 +212,62 @@ export async function sendDocument(
   }
 }
 
+/**
+ * Скачивает файл из Telegram и возвращает data URL для API модели.
+ * Лимит — 4 МБ: у vision-моделей всё равно ужимается до мегабайта,
+ * а KV-значение не должно раздуваться.
+ */
+export async function downloadTelegramFile(
+  env: Env,
+  fileId: string,
+  maxBytes = 4 * 1024 * 1024,
+): Promise<{ dataUrl: string; mime: string; size: number } | { error: string }> {
+  const base = (env.TELEGRAM_API_BASE || 'https://api.telegram.org').replace(/\/+$/, '')
+  // https://api.telegram.org/file/bot<token>/<file_path>
+  const fileUrlBase = `${base}/file/bot${env.TELEGRAM_BOT_TOKEN}/`
+
+  try {
+    const info = await tgCall<{ file_path?: string; file_size?: number }>(env, 'getFile', { file_id: fileId })
+    if (!info?.file_path) return { error: 'Telegram не отдал путь к файлу' }
+    if (info.file_size && info.file_size > maxBytes) {
+      return { error: `файл больше ${Math.round(maxBytes / 1024 / 1024)} МБ` }
+    }
+
+    const res = await fetch(`${fileUrlBase}${info.file_path}`)
+    if (!res.ok) return { error: `не удалось скачать файл (${res.status})` }
+
+    const buf = new Uint8Array(await res.arrayBuffer())
+    if (buf.byteLength > maxBytes) {
+      return { error: `файл больше ${Math.round(maxBytes / 1024 / 1024)} МБ` }
+    }
+
+    const mime = res.headers.get('content-type')?.split(';')[0] || guessMime(info.file_path)
+    return { dataUrl: `data:${mime};base64,${base64(buf)}`, mime, size: buf.byteLength }
+  } catch (e) {
+    return { error: e instanceof Error ? e.message : String(e) }
+  }
+}
+
+function guessMime(path: string): string {
+  const ext = path.split('.').pop()?.toLowerCase()
+  const map: Record<string, string> = {
+    png: 'image/png',
+    webp: 'image/webp',
+    gif: 'image/gif',
+    heic: 'image/heic',
+  }
+  return map[ext ?? ''] ?? 'image/jpeg'
+}
+
+function base64(bytes: Uint8Array): string {
+  let out = ''
+  const chunk = 0x8000
+  for (let i = 0; i < bytes.length; i += chunk) {
+    out += String.fromCharCode(...bytes.subarray(i, i + chunk))
+  }
+  return btoa(out)
+}
+
 export async function sendTyping(env: Env, chatId: number): Promise<void> {
   try {
     await tgCall(env, 'sendChatAction', { chat_id: chatId, action: 'typing' })

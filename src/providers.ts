@@ -37,6 +37,19 @@ export function getProviders(env: Env): Record<string, ProviderDef> {
   }
 }
 
+/**
+ * Провайдеры без метаданных (NVIDIA NIM) не сообщают возможности модели.
+ * Определяем по имени — известные vision-семейства.
+ */
+export function visionByName(modelId: string): boolean | undefined {
+  const id = modelId.toLowerCase()
+  if (/(vision|llava|vila|vl-|qwen2-vl|qwen2\.5-vl|internvl|cosmos-reason|phi-3\.5-vision|llama-3\.2-\d+b-vision|paligemma|idefics|pixtral|molmo|gemma-3)/.test(id)) {
+    return true
+  }
+  if (/(deepseek-r1|deepseek-v4|minimax|^qwen-qwen2-5-1-5b)/.test(id)) return false
+  return undefined
+}
+
 export function isFreeModel(p: ProviderDef, modelId: string): boolean {
   return p.freeHints.some((h) => modelId.includes(h))
 }

@@ -2,6 +2,7 @@ import type { Env, TgMessage } from './types'
 import { deleteMessage, editMessage, sendMessage } from './tg'
 import { getProviders, isFreeModel } from './providers'
 import { fetchModels, humanizeLlmError } from './llm'
+import { visionByName } from './providers'
 import { adminId, approveUser, isAdmin, listAccess, removeUser, rejectUser } from './access'
 import {
   resolveLimits,
@@ -27,9 +28,14 @@ import {
   deleteDialog,
   getCurrentDialog,
   getModelCache,
+  getModelCacheFull,
   listDialogs,
   loadDialog,
   loadUser,
+  modelSupportsVision,
+  getVisionOverride,
+  setVisionOverride,
+  visionModels,
   maskKey,
   renameDialog,
   resolveApiKey,
@@ -57,6 +63,7 @@ export const BOT_COMMANDS = [
   { command: 'status', description: 'Текущие настройки' },
   { command: 'think', description: 'Размышления: off/low/medium/high' },
   { command: 'thinkbudget', description: 'Токены на размышления по уровням (админ)' },
+  { command: 'vision', description: 'Может ли модель смотреть картинки' },
   { command: 'maxout', description: 'Потолок токенов в ответе' },
   { command: 'maxctx', description: 'Сколько истории уходит в модель' },
   { command: 'big', description: 'Разрешить большие ответы (админ)' },
@@ -169,6 +176,10 @@ export async function handleCommand(ctx: CommandContext, command: string, args: 
 
     case 'thinkbudget':
       await handleThinkBudget(ctx, args)
+      return true
+
+    case 'vision':
+      await handleVision(ctx, args)
       return true
 
     case 'maxout':
@@ -485,7 +496,7 @@ async function handleStatus(ctx: CommandContext): Promise<void> {
     ctx.chatId,
     [
       `Провайдер: ${def?.label ?? user.provider}`,
-      `Модель: ${user.models[user.provider] ?? def?.defaultModel ?? '—'}`,
+      `Модель: ${user.models[user.provider] ?? def?.defaultModel ?? '—'}${(await modelSupportsVision(ctx.env, user.provider, user.models[user.provider] ?? def?.defaultModel ?? '')) ? ' 🖼 (видит картинки)' : ' (только текст)'}`,
       `Диалог: «${dialog.title}» (${items.length} всего)`,
       `Системный промпт: ${dialog.system ? dialog.system.slice(0, 80) : '—'}`,
       `Ключ: ${kvKey ? 'в KV (зашифрован)' : envKey ? 'в секретах воркера' : 'нет'}`,
@@ -566,6 +577,56 @@ async function handleThink(ctx: CommandContext, args: string): Promise<void> {
       : `🧠 Размышления: ${thinkLabel(provider, model, normalized as ThinkLevel)}.\nФайл с размышлениями придёт после ответа.`
 
   await sendMessage(ctx.env, ctx.chatId, note)
+}
+
+async function handleVision(ctx: CommandContext, args: string): Promise<void> {
+  const user = await loadUser(ctx.env, ctx.chatId)
+  const provider = user.provider
+  const model = user.models[provider] ?? getProviders(ctx.env)[provider]?.defaultModel ?? ''
+  const admin = isAdmin(ctx.env, ctx.userId)
+  const arg = args.trim().toLowerCase()
+
+  const override = await getVisionOverride(ctx.env, provider, model)
+  const supports = await modelSupportsVision(ctx.env, provider, model)
+  const list = await visionModels(ctx.env, provider)
+
+  if (!arg) {
+    const lines = [
+      `🖼 Модель: ${model || '—'}`,
+      `Картинки: ${supports ? '✅ принимает' : '❌ только текст'}${override !== null ? ` (задано вручную: ${override ? 'вкл' : 'выкл'})` : ''}`,
+      '',
+      list.length > 0
+        ? `С поддержкой изображений:\n${list.slice(0, 10).map((m: string) => `• ${m}`).join('\n')}`
+        : 'У этого провайдера нет моделей с поддержкой изображений.',
+      '',
+      admin ? 'Принудительно: /vision on | /vision off | /vision auto' : 'Менять может только админ.',
+    ]
+    await sendMessage(ctx.env, ctx.chatId, lines.join('\n'))
+    return
+  }
+
+  if (!admin) {
+    await sendMessage(ctx.env, ctx.chatId, '🔒 Переопределять возможности модели может только админ.')
+    return
+  }
+
+  if (arg === 'on' || arg === 'вкл') {
+    await setVisionOverride(ctx.env, provider, model, true)
+    await sendMessage(ctx.env, ctx.chatId, `✅ Модель ${model} будет получать картинки.`)
+    return
+  }
+  if (arg === 'off' || arg === 'выкл') {
+    await setVisionOverride(ctx.env, provider, model, false)
+    await sendMessage(ctx.env, ctx.chatId, `✅ Модель ${model} будет считаться текстовой.`)
+    return
+  }
+  if (arg === 'auto' || arg === 'авто') {
+    await setVisionOverride(ctx.env, provider, model, null)
+    await sendMessage(ctx.env, ctx.chatId, '✅ Вернул автоматическое определение.')
+    return
+  }
+
+  await sendMessage(ctx.env, ctx.chatId, 'Использование: /vision on | off | auto')
 }
 
 async function handleThinkBudget(ctx: CommandContext, args: string): Promise<void> {
@@ -847,7 +908,7 @@ async function loadModelIds(env: Env, provider: string, force = false): Promise<
   if (!def) throw new Error('неизвестный провайдер')
   if (!key) throw new Error('нет ключа')
   const res = await fetchModels(def.baseUrl, key, AbortSignal.timeout(12_000))
-  if (res.ids.length > 0) await saveModelCache(env, provider, res.ids, res.tools)
+  if (res.ids.length > 0) await saveModelCache(env, provider, res.ids, res.tools, res.vision)
   return res.ids
 }
 
@@ -882,10 +943,16 @@ export async function showModels(
   const slice = filtered.slice(p * PAGE, p * PAGE + PAGE)
 
   const current = user.models[provider]
+  const cache = await getModelCacheFull(env, provider)
+
+  const visionOf = (id: string) =>
+    cache?.vision[id] === true || visionByName(id) === true
+
   const rows = slice.map((id) => {
     const mark = current === id ? '✅ ' : ''
     const free = def && isFreeModel(def, id) ? ' 🆓' : ''
-    return [{ text: `${mark}${id}${free}`, callback_data: `ms:${provider}:${all.indexOf(id)}` }]
+    const eye = visionOf(id) ? ' 🖼' : ''
+    return [{ text: `${mark}${id}${free}${eye}`, callback_data: `ms:${provider}:${all.indexOf(id)}` }]
   })
 
   if (!filter && pages > 1) {
@@ -900,6 +967,7 @@ export async function showModels(
     `Модели ${def?.label ?? provider}${filter ? ` · фильтр «${filter}»` : ''}`,
     `стр. ${p + 1}/${pages} · всего ${filtered.length}`,
     current ? `сейчас: ${current}` : `сейчас: по умолчанию (${def?.defaultModel ?? '—'})`,
+    '🖼 — принимает картинки',
   ].join('\n')
 
   if (editTo) {
@@ -982,10 +1050,15 @@ async function handlePing(ctx: CommandContext, args: string): Promise<void> {
   try {
     const res = await fetchModels(def.baseUrl, key, AbortSignal.timeout(12_000))
     const ms = Date.now() - t0
-    await saveModelCache(ctx.env, provider, res.ids, res.tools)
+    await saveModelCache(ctx.env, provider, res.ids, res.tools, res.vision)
     const withTools = Object.values(res.tools).filter(Boolean).length
-    const toolsNote = Object.keys(res.tools).length > 0 ? ` · с tools: ${withTools}` : ''
-    await sendMessage(ctx.env, ctx.chatId, `✅ ${def.label} · ${ms} мс · моделей: ${res.ids.length}${toolsNote}`)
+    const withVision = Object.values(res.vision).filter(Boolean).length
+    const notes = [
+      Object.keys(res.tools).length > 0 ? `tools: ${withTools}` : '',
+      Object.keys(res.vision).length > 0 ? `vision: ${withVision}` : '',
+    ].filter(Boolean)
+    const tail = notes.length > 0 ? ` · ${notes.join(' · ')}` : ''
+    await sendMessage(ctx.env, ctx.chatId, `✅ ${def.label} · ${ms} мс · моделей: ${res.ids.length}${tail}`)
   } catch (e) {
     const ms = Date.now() - t0
     await sendMessage(ctx.env, ctx.chatId, `❌ ${def.label} · ${ms} мс\n${humanizeLlmError(e)}`)

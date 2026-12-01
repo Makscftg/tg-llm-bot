@@ -163,6 +163,8 @@ export interface ModelsResult {
   ids: string[]
   /** model id → поддерживает ли function calling */
   tools: Record<string, boolean>
+  /** model id → принимает ли изображения */
+  vision: Record<string, boolean>
 }
 
 export async function fetchModels(baseUrl: string, apiKey: string, signal?: AbortSignal): Promise<ModelsResult> {
@@ -183,6 +185,7 @@ export async function fetchModels(baseUrl: string, apiKey: string, signal?: Abor
   const list: unknown[] = Array.isArray(json?.data) ? json.data : Array.isArray(json) ? json : []
   const ids: string[] = []
   const tools: Record<string, boolean> = {}
+  const vision: Record<string, boolean> = {}
 
   for (const m of list) {
     if (typeof m === 'string') {
@@ -193,12 +196,20 @@ export async function fetchModels(baseUrl: string, apiKey: string, signal?: Abor
     if (typeof id !== 'string' || id.length === 0) continue
     ids.push(id)
 
-    // packet.ai: tool support в hai.supports_tools; OpenAI: только id
-    const flag = (m as any)?.hai?.supports_tools ?? (m as any)?.supports_tools
+    // packet.ai: возможности в hai.supports_tools и hai.modalities
+    const meta = (m as any)?.hai ?? m
+    const flag = meta?.supports_tools ?? (m as any)?.supports_tools
     if (typeof flag === 'boolean') tools[id] = flag
+
+    const modalities = meta?.modalities
+    if (Array.isArray(modalities)) {
+      vision[id] = modalities.some((x: unknown) => typeof x === 'string' && /image|vision/i.test(x))
+    } else if (typeof (m as any)?.supports_vision === 'boolean') {
+      vision[id] = (m as any).supports_vision
+    }
   }
 
-  return { ids: ids.sort(), tools }
+  return { ids: ids.sort(), tools, vision }
 }
 
 function extractError(raw: string): string {
@@ -220,8 +231,22 @@ function extractError(raw: string): string {
 export function humanizeLlmError(e: unknown): string {
   if (e instanceof LlmError) {
     if (e.status === 401) return '🔑 Ключ не принят (401). Проверьте ключ: /key <провайдер> <ключ>.'
-    if (e.status === 403)
-      return '🚫 403 от провайдера. Ключ может быть валиден, но запрос режет защита (частая история с Cloudflare WAF). Проверьте: /ping'
+    if (e.status === 403) {
+      const waf = /attention required|cloudflare|blocked/i.test(e.detail)
+      return waf
+        ? [
+            '🚫 Провайдер заблокировал запрос на своей защите (403, Cloudflare WAF).',
+            '',
+            'Ключ тут ни при чём — блокируется IP, с которого идёт запрос.',
+            'У Cloudflare Workers он общий и периодически попадает в бан.',
+            '',
+            'Что делать:',
+            '• переключиться на другого провайдера: /provider',
+            '• направить бота через свой релей (PACKET_BASE_URL)',
+            '• проверить текущий статус: /ping',
+          ].join('\n')
+        : '🚫 403 от провайдера. Проверьте права ключа: /ping'
+    }
     if (e.status === 404) return '🧭 Модель или эндпоинт не найдены (404). Выберите другую: /model'
     if (e.status === 429) return '⏳ Лимит запросов у провайдера (429). Подождите минуту.'
     if (e.status >= 500) return `🛠 Провайдер ответил ${e.status}. Это на их стороне, повторите позже.`

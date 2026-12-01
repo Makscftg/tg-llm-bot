@@ -2,6 +2,8 @@ import type { Env, TgUpdate } from './types'
 import { handleUpdate } from './bot'
 import { ADMIN_ONLY_COMMANDS, BOT_COMMANDS } from './commands'
 import { adminId } from './access'
+import { getProviders } from './providers'
+import { resolveApiKey } from './store'
 
 const json = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data, null, 2), {
@@ -77,6 +79,44 @@ export default {
       const stub = env.RUNNER.get(env.RUNNER.idFromName(chat))
       const res = await stub.fetch('https://runner/status')
       return new Response(await res.text(), { headers: { 'content-type': 'application/json' } })
+    }
+
+    /**
+     * Диагностика провайдера из самого воркера (его egress-IP):
+     *   /debug/provider?secret=...&provider=packet
+     */
+    if (request.method === 'GET' && url.pathname === '/debug/provider') {
+      if (!env.WEBHOOK_SECRET || url.searchParams.get('secret') !== env.WEBHOOK_SECRET) {
+        return json({ ok: false, error: 'forbidden' }, 403)
+      }
+      const provider = url.searchParams.get('provider') || env.DEFAULT_PROVIDER || 'packet'
+      const providers = getProviders(env)
+      const def = providers[provider]
+      if (!def) return json({ ok: false, error: 'unknown provider' }, 400)
+
+      const key = await resolveApiKey(env, provider)
+      if (!key) return json({ ok: false, error: 'no key' }, 400)
+
+      const t0 = Date.now()
+      try {
+        const res = await fetch(`${def.baseUrl}/models`, {
+          headers: { authorization: `Bearer ${key}` },
+          signal: AbortSignal.timeout(15_000),
+        })
+        const raw = await res.text()
+        return json({
+          ok: res.ok,
+          provider,
+          baseUrl: def.baseUrl,
+          status: res.status,
+          ms: Date.now() - t0,
+          cfRay: res.headers.get('cf-ray'),
+          mitigated: res.headers.get('cf-mitigated'),
+          bodyPreview: raw.slice(0, 300),
+        })
+      } catch (e) {
+        return json({ ok: false, provider, error: String(e), ms: Date.now() - t0 }, 502)
+      }
     }
 
     if (request.method !== 'POST' || url.pathname !== '/webhook') {
