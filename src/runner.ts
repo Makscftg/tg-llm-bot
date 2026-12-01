@@ -6,7 +6,7 @@ import { deleteMessage, editMessage, sendMessage, sendPlain, sendTyping, sendDoc
 import { planDelivery, fileSafe, timestamp, humanSize, SINGLE_LIMIT } from './deliver'
 import { reasoningParams, type ThinkBudgets } from './reasoning'
 import { charsForTokens } from './limits'
-import { findSkill, toolSpecs } from './skills'
+import { findSkill, toolSpecs, WEB_SYSTEM_HINT } from './skills'
 import { limiterInterval } from './limiter'
 
 /**
@@ -19,7 +19,24 @@ import { limiterInterval } from './limiter'
 const SEGMENT_TOKENS = 8_192
 const PREVIEW_EVERY_MS = 3_000
 const MAX_PREVIEW_EDITS = 18
-const MAX_TOOL_ROUNDS = 3
+const MAX_TOOL_ROUNDS = 5
+const MAX_TOOL_CALLS_PER_TURN = 6
+
+function mergeUsage(
+  a: ChatResult['usage'],
+  b: ChatResult['usage'],
+): ChatResult['usage'] {
+  return {
+    prompt_tokens: (a?.prompt_tokens ?? 0) + (b?.prompt_tokens ?? 0),
+    completion_tokens: (a?.completion_tokens ?? 0) + (b?.completion_tokens ?? 0),
+    total_tokens: (a?.total_tokens ?? 0) + (b?.total_tokens ?? 0),
+    prompt_tokens_details: {
+      cached_tokens:
+        (a?.prompt_tokens_details?.cached_tokens ?? 0) +
+        (b?.prompt_tokens_details?.cached_tokens ?? 0),
+    },
+  }
+}
 /** Сколько последних сообщений с картинками передавать повторно */
 const MAX_IMAGE_MESSAGES = 2
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
@@ -57,6 +74,8 @@ export interface Job {
   history: ChatMsg[]
   /** Ручные бюджеты размышлений (админ) */
   thinkBudgets?: ThinkBudgets
+  /** Доступ к интернету (поиск и страницы) */
+  web?: boolean
   provider: string
   model: string
   think: ThinkLevel
@@ -91,6 +110,8 @@ export interface EnqueueInput {
   history: ChatMsg[]
   /** Ручные бюджеты размышлений (админ) */
   thinkBudgets?: ThinkBudgets
+  /** Доступ к интернету (поиск и страницы) */
+  web?: boolean
   provider: string
   model: string
   think: ThinkLevel
@@ -171,6 +192,7 @@ export class ChatRunner {
       text: input.text,
       images: input.images,
       history: input.history,
+      web: input.web,
       thinkBudgets: input.thinkBudgets,
       provider: input.provider,
       model: input.model,
@@ -385,20 +407,12 @@ export class ChatRunner {
       budgets: job.thinkBudgets,
     })
 
-    const toolsAvailable = toolSpecs().length > 0
+    const toolsAvailable = job.web === true && toolSpecs().length > 0
     if (toolsAvailable) {
-      const res = await completeChat({
-        baseUrl: def.baseUrl,
-        apiKey,
-        model: job.model,
-        messages: await this.buildMessages(job, system),
-        tools: toolSpecs(),
-        maxTokens: segmentTokens,
-        extraBody,
-      })
+      const res = await this.runToolLoop(job, def.baseUrl, apiKey, system, segmentTokens, extraBody)
+      this.addUsage(job, res)
       job.textSoFar = (job.textSoFar + res.text).trimEnd()
       job.finishReason = res.finishReason
-      this.addUsage(job, res)
       return { more: false }
     }
 
@@ -481,6 +495,81 @@ export class ChatRunner {
     return { more }
   }
 
+  /**
+   * Цикл «модель → инструменты → модель». Нужен для интернета: сначала
+   * web_search, потом open_url, потом ответ со ссылками.
+   */
+  private async runToolLoop(
+    job: Job,
+    baseUrl: string,
+    apiKey: string,
+    system: string | null,
+    maxTokens: number,
+    extraBody: Record<string, unknown>,
+  ): Promise<ChatResult> {
+    const messages = await this.buildMessages(job, system)
+    const tools = toolSpecs()
+    let usage: ChatResult['usage']
+    let finishReason: string | undefined
+    let calls = 0
+
+    for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+      if (this.cancelled.has(job.id)) throw new CancelledSignal()
+
+      const res = await completeChat({
+        baseUrl,
+        apiKey,
+        model: job.model,
+        messages,
+        tools,
+        maxTokens,
+        extraBody,
+      })
+
+      if (res.usage) {
+        // суммируем расход по всем раундам, иначе статистика врёт в меньшую сторону
+        usage = mergeUsage(usage, res.usage)
+      }
+      if (res.finishReason) finishReason = res.finishReason
+
+      if (res.toolCalls.length === 0) {
+        return { text: res.text, toolCalls: [], usage, finishReason }
+      }
+
+      messages.push({ role: 'assistant', content: res.text || null, tool_calls: res.toolCalls })
+
+      for (const call of res.toolCalls) {
+        calls++
+        const skill = findSkill(call.function.name)
+        let output: string
+
+        if (calls > MAX_TOOL_CALLS_PER_TURN) {
+          output = 'Лимит вызовов инструментов на один ответ исчерпан. Отвечай по тому, что уже есть.'
+        } else if (!skill) {
+          output = `Инструмент ${call.function.name} не поддерживается.`
+        } else {
+          try {
+            const args = call.function.arguments
+              ? (JSON.parse(call.function.arguments) as Record<string, unknown>)
+              : {}
+            output = await skill.run(args, { env: this.env, chatId: job.chatId, userId: job.userId })
+          } catch (e) {
+            output = `Ошибка инструмента ${call.function.name}: ${(e as Error).message}`
+          }
+        }
+
+        messages.push({ role: 'tool', tool_call_id: call.id, content: output.slice(0, 8000) })
+      }
+    }
+
+    return {
+      text: '⚠️ Не удалось собрать ответ: слишком много шагов с инструментами. Попробуйте переформулировать.',
+      toolCalls: [],
+      usage,
+      finishReason,
+    }
+  }
+
   private previewText(full: string): string {
     if (full.length <= SINGLE_LIMIT) return full || '▍'
     const head = full.slice(0, SINGLE_LIMIT - 260)
@@ -494,7 +583,9 @@ export class ChatRunner {
    */
   private async buildMessages(job: Job, system: string | null): Promise<ApiMessage[]> {
     const messages: ApiMessage[] = []
-    if (system) messages.push({ role: 'system', content: system })
+
+    const base = system ? `${system}\n\n${WEB_SYSTEM_HINT}` : job.web ? WEB_SYSTEM_HINT : ''
+    if (base) messages.push({ role: 'system', content: base })
 
     const withImages = job.history.filter((m) => m.role === 'user' && (m.images?.length ?? 0) > 0)
     const keep = new Set(withImages.slice(-MAX_IMAGE_MESSAGES).map((m) => m.ts))

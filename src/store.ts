@@ -46,7 +46,7 @@ export function defaultUser(env: Env): UserState {
   const wanted = env.DEFAULT_PROVIDER || 'packet'
   const provider = providers[wanted] ? wanted : Object.keys(providers)[0]!
   const now = Date.now()
-  return { provider, models: {}, current: null, thinking: 'off', big: false, dialogs: [], createdAt: now, updatedAt: now }
+  return { provider, models: {}, current: null, thinking: 'off', big: false, web: true, dialogs: [], createdAt: now, updatedAt: now }
 }
 
 /* ------------------------------ пользователь ------------------------------ */

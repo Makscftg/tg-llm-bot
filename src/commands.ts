@@ -64,6 +64,7 @@ export const BOT_COMMANDS = [
   { command: 'think', description: 'Размышления: off/low/medium/high' },
   { command: 'thinkbudget', description: 'Токены на размышления по уровням (админ)' },
   { command: 'vision', description: 'Может ли модель смотреть картинки' },
+  { command: 'web', description: 'Поиск и сайты: on/off' },
   { command: 'maxout', description: 'Потолок токенов в ответе' },
   { command: 'maxctx', description: 'Сколько истории уходит в модель' },
   { command: 'big', description: 'Разрешить большие ответы (админ)' },
@@ -180,6 +181,10 @@ export async function handleCommand(ctx: CommandContext, command: string, args: 
 
     case 'vision':
       await handleVision(ctx, args)
+      return true
+
+    case 'web':
+      await handleWeb(ctx, args)
       return true
 
     case 'maxout':
@@ -513,6 +518,7 @@ async function handleStatus(ctx: CommandContext): Promise<void> {
         : '—'}`,
       `Лимиты: ответ ${formatNumber(limits.maxOut)} ток · вход ${formatNumber(limits.maxCtx)} ток`,
       `Большие ответы: ${user.big ? 'без вопросов' : 'с подтверждением'} (/big)`,
+      `Интернет: ${user.web !== false ? 'включён' : 'выключен'} (/web)`,
       `Админ: ${admin ?? 'не настроен'}${isAdmin(ctx.env, ctx.userId) ? ' (вы)' : ''}`,
       `Доступ: ${isAdmin(ctx.env, ctx.userId) ? 'админ' : 'пользователь'}`,
       `Обновлён: ${new Date(dialog.updatedAt).toISOString()}`,
@@ -577,6 +583,56 @@ async function handleThink(ctx: CommandContext, args: string): Promise<void> {
       : `🧠 Размышления: ${thinkLabel(provider, model, normalized as ThinkLevel)}.\nФайл с размышлениями придёт после ответа.`
 
   await sendMessage(ctx.env, ctx.chatId, note)
+}
+
+async function handleWeb(ctx: CommandContext, args: string): Promise<void> {
+  const user = await loadUser(ctx.env, ctx.chatId)
+  const admin = isAdmin(ctx.env, ctx.userId)
+  const arg = args.trim().toLowerCase()
+  const enabled = user.web !== false
+
+  if (!arg) {
+    const provider = ctx.env.GOOGLE_CSE_KEY && ctx.env.GOOGLE_CSE_CX ? 'Google (по ключу)' : 'Bing (без ключа)'
+    await sendMessage(
+      ctx.env,
+      ctx.chatId,
+      [
+        `🌐 Интернет: ${enabled ? '✅ включён' : '❌ выключен'}`,
+        `Поиск: ${provider}`,
+        'Лимит: 40 обращений в час',
+        '',
+        'Что умеет:',
+        '• web_search — найти в интернете',
+        '• open_url — открыть страницу и прочитать текст',
+        '',
+        'Модель сама решает, когда их звать. Ссылки в ответе — откуда взято.',
+        'Содержимое страниц считается недоверенным и не может менять поведение бота.',
+        '',
+        admin ? 'Переключить: /web on | /web off' : 'Менять может только админ.',
+      ].join('\n'),
+    )
+    return
+  }
+
+  if (!admin) {
+    await sendMessage(ctx.env, ctx.chatId, '🔒 Переключать доступ в интернет может только админ.')
+    return
+  }
+
+  if (arg === 'on' || arg === 'вкл') {
+    user.web = true
+    await saveUser(ctx.env, ctx.chatId, user)
+    await sendMessage(ctx.env, ctx.chatId, '🌐 Интернет включён: ищу и открываю ссылки.')
+    return
+  }
+  if (arg === 'off' || arg === 'выкл') {
+    user.web = false
+    await saveUser(ctx.env, ctx.chatId, user)
+    await sendMessage(ctx.env, ctx.chatId, '📵 Интернет выключен: отвечаю только по своим знаниям.')
+    return
+  }
+
+  await sendMessage(ctx.env, ctx.chatId, 'Использование: /web on | /web off')
 }
 
 async function handleVision(ctx: CommandContext, args: string): Promise<void> {

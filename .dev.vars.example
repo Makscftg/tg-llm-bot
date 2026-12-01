@@ -26,3 +26,8 @@ NVIDIA_API_KEY=
 # Переопределение базовых URL (безопасно оставить пустыми)
 PACKET_BASE_URL=https://api.packet.ai/v1
 NVIDIA_BASE_URL=https://integrate.api.nvidia.com/v1
+
+# Необязательно: Google Programmable Search (100 запросов/день бесплатно).
+# Без них бот ищет через Bing.
+GOOGLE_CSE_KEY=
+GOOGLE_CSE_CX=

@@ -10,6 +10,11 @@ workers_dev = true
 enabled = true
 
 [vars]
+# Необязательно: официальный поиск Google (100 запросов/день бесплатно).
+# Без ключей используется Bing через HTML.
+# GOOGLE_CSE_KEY = ""
+# GOOGLE_CSE_CX = ""
+
 # Провайдер по умолчанию: packet | nvidia
 # nvidia выбран потому, что packet.ai периодически отвечает 403 на запросы
 # с IP-пулов Cloudflare. Переключение в чате: /provider

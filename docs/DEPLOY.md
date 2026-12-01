@@ -171,6 +171,21 @@ curl "https://tg-llm-bot.<sub>.workers.dev/debug/state?secret=$WH&chat=12345"
 это не мешает: одна и та же «комната» Durable Object обслуживает чат
 последовательно.
 
+## Поиск в интернете (необязательно)
+
+По умолчанию работает Bing без ключей. Для официального поиска Google:
+
+1. https://developers.google.com/custom-search/v1/overview — получить API key;
+2. https://programmablesearchengine.google.com/ — создать поисковое ядро, взять CX;
+3. задать секреты:
+
+```bash
+npx wrangler secret put GOOGLE_CSE_KEY
+npx wrangler secret put GOOGLE_CSE_CX
+```
+
+Бесплатно 100 запросов в день.
+
 ## Частые проблемы
 
 | Симптом | Причина | Что делать |

@@ -21,6 +21,9 @@ export interface Env {
   DEFAULT_PROVIDER?: string
   LLM_TIMEOUT_MS?: string
 
+  GOOGLE_CSE_KEY?: string
+  GOOGLE_CSE_CX?: string
+
   PACKET_API_KEY?: string
   PACKET_BASE_URL?: string
   PACKET_DEFAULT_MODEL?: string
@@ -124,6 +127,8 @@ export interface UserState {
   maxCtx?: number
   /** Разрешить большие ответы без подтверждения (/big on) */
   big?: boolean
+  /** Доступ к интернету: поиск и открытие страниц */
+  web?: boolean
   /** Бюджет «размышлений» по уровням, если задан вручную (админ) */
   thinkBudgets?: Partial<Record<'low' | 'medium' | 'high', number>>
   /** Список диалогов (краткие карточки), новые сверху */

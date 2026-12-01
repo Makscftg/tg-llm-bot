@@ -6,6 +6,8 @@ import { getProviders } from './providers'
 import { getCurrentDialog, loadUser, modelSupportsVision, resolveApiKey, visionModels } from './store'
 import { completeChat, humanizeLlmError } from './llm'
 import { TEST_IMAGE } from './testimage'
+import { fetchPage, isHtml } from './webtools'
+import { extractReadable } from './extract'
 
 const json = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data, null, 2), {
@@ -122,6 +124,68 @@ export default {
     }
 
     /**
+     * Проверка доступа к внешнему сайту из воркера:
+     *   /debug/fetch?secret=...&url=https://example.com
+     */
+    if (request.method === 'GET' && url.pathname === '/debug/fetch') {
+      if (!env.WEBHOOK_SECRET || url.searchParams.get('secret') !== env.WEBHOOK_SECRET) {
+        return json({ ok: false, error: 'forbidden' }, 403)
+      }
+      const target = url.searchParams.get('url')
+      if (!target) return json({ ok: false, error: 'url required' }, 400)
+
+      const raw = url.searchParams.get('raw') === '1'
+
+      try {
+        const page = await fetchPage(target, { timeoutMs: 15_000 })
+        return json({
+          ok: true,
+          finalUrl: page.url,
+          status: page.status,
+          contentType: page.contentType,
+          bytes: page.bytes,
+          redirected: page.redirected,
+          looksHtml: isHtml(page.contentType, page.body),
+          mentionsCloudflare: /cloudflare|durable|workers/i.test(page.body),
+          hasChallenge: /attention required|just a moment|cf-challenge|captcha/i.test(page.body),
+          preview: page.body.slice(0, raw ? 200_000 : 200),
+        })
+      } catch (e) {
+        return json({ ok: false, error: e instanceof Error ? e.message : String(e), status: (e as any)?.status ?? 0 }, 502)
+      }
+    }
+
+    /**
+     * Извлечение статьи из страницы:
+     *   /debug/extract?secret=...&url=https://...
+     */
+    if (request.method === 'GET' && url.pathname === '/debug/extract') {
+      if (!env.WEBHOOK_SECRET || url.searchParams.get('secret') !== env.WEBHOOK_SECRET) {
+        return json({ ok: false, error: 'forbidden' }, 403)
+      }
+      const target = url.searchParams.get('url')
+      if (!target) return json({ ok: false, error: 'url required' }, 400)
+
+      try {
+        const page = await fetchPage(target, { timeoutMs: 20_000 })
+        const art = extractReadable(page.body, page.url)
+        return json({
+          ok: true,
+          url: page.url,
+          status: page.status,
+          bytes: page.bytes,
+          title: art.title,
+          site: art.siteName,
+          fallback: art.fallback,
+          textLen: art.text.length,
+          text: art.text.slice(0, 1200),
+        })
+      } catch (e) {
+        return json({ ok: false, error: e instanceof Error ? e.message : String(e) }, 502)
+      }
+    }
+
+    /**
      * Состояние пользователя и способности выбранной модели:
      *   /debug/state?secret=...&chat=<chatId>
      */
@@ -144,6 +208,7 @@ export default {
         vision: await modelSupportsVision(env, user.provider, model),
         visionModels: await visionModels(env, user.provider),
         thinking: user.thinking ?? 'off',
+        web: user.web !== false,
         limits: { maxOut: user.maxOut, maxCtx: user.maxCtx, big: user.big ?? false },
         budgets: user.thinkBudgets ?? null,
         dialog: { id: dialog.id, title: dialog.title, messages: dialog.messages.length },
