@@ -1,0 +1,19 @@
+{
+  "name": "tg-llm-bot",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Приватный Telegram-бот к LLM через OpenAI-совместимые API (Cloudflare Workers + KV)",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "tail": "wrangler tail",
+    "kv:create": "wrangler kv namespace create STATE"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261127.1",
+    "typescript": "^5.6.3",
+    "wrangler": "^4.0.0"
+  }
+}

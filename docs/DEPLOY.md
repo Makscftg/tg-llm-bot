@@ -1,0 +1,161 @@
+# Развёртывание
+
+Пошаговая инструкция: от пустой машины до работающего бота.
+Всё укладывается в бесплатный план Cloudflare, карта не нужна.
+
+## Что понадобится
+
+| Что | Где взять |
+|---|---|
+| Node.js 20+ | https://nodejs.org |
+| Аккаунт Cloudflare | https://dash.cloudflare.com/sign-up |
+| Токен бота | [@BotFather](https://t.me/BotFather) → `/newbot` |
+| Ключ провайдера | packet.ai · NVIDIA NIM · любой OpenAI-совместимый |
+
+## 1. Код и зависимости
+
+```bash
+git clone https://github.com/Makscftg/tg-llm-bot.git
+cd tg-llm-bot
+npm install
+npx wrangler login          # вход в Cloudflare в браузере
+```
+
+## 2. Хранилище
+
+```bash
+npx wrangler kv namespace create STATE
+```
+
+Wrangler выведет `id = "..."`. Вставьте его в `wrangler.toml`:
+
+```toml
+[[kv_namespaces]]
+binding = "STATE"
+id = "вставьте_id_сюда"
+```
+
+Durable Objects (очередь и лимитер) создаются автоматически при первом деплое —
+отдельная команда не нужна.
+
+## 3. Секреты
+
+Всё, что нельзя хранить в репозитории, идёт секретами:
+
+```bash
+# токен бота от BotFather
+npx wrangler secret put TELEGRAM_BOT_TOKEN
+
+# случайная строка, это же значение проверяется в заголовке вебхука
+openssl rand -hex 24 | npx wrangler secret put WEBHOOK_SECRET
+
+# мастер-ключ шифрования API-ключей (32 байта в base64)
+openssl rand -base64 32 | npx wrangler secret put MASTER_KEY
+
+# ключи провайдеров — можно задать здесь или потом командами /key в боте
+npx wrangler secret put PACKET_API_KEY
+npx wrangler secret put NVIDIA_API_KEY
+```
+
+`WEBHOOK_SECRET` и `MASTER_KEY` сохраните в надёжном месте: первый нужен для
+`/setup`, второй — чтобы расшифровывать уже сохранённые ключи. Если
+`MASTER_KEY` не задан, ключ выводится из токена бота (работает, но хуже).
+
+## 4. Переменные в `wrangler.toml`
+
+```toml
+[vars]
+DEFAULT_PROVIDER = "packet"        # packet | nvidia
+ADMIN_USER_ID = ""                 # ваш Telegram ID (узнать: /whoami)
+ADMIN_USERNAME = ""                # запасной вариант, если ID ещё не знаете
+ALLOWED_USERS = ""                 # доп. пользователи через запятую
+LLM_TIMEOUT_MS = "180000"          # таймаут одного сегмента генерации
+```
+
+Если админ ещё не задан, бот никого не пустит, но ответит на `/whoami` — так
+можно узнать свой ID и вписать его.
+
+## 5. Деплой
+
+```bash
+npm run deploy
+```
+
+Первый деплой может спросить про `workers.dev`-поддомен. В неинтерактивном
+режиме его можно зарегистрировать через API:
+
+```bash
+curl -X PUT "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/workers/subdomain" \
+  -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"subdomain":"ваше-имя"}'
+```
+
+## 6. Вебхук
+
+Откройте в браузере:
+
+```
+https://tg-llm-bot.<ваш-поддомен>.workers.dev/setup?secret=<WEBHOOK_SECRET>
+```
+
+Скрипт ставит вебхук и меню команд. Повторный вызов безопасен. В ответе должно
+быть `"ok": true` и `"setWebhook": {"ok": true}`.
+
+Затем напишите боту `/start` и `/whoami`.
+
+## 7. Первая настройка в чате
+
+```
+/model            выбрать модель
+/ping packet      проверить ключ и связь
+/think off        размышления выключены (рекомендуется по умолчанию)
+/maxout 8192      потолок ответа (админ)
+```
+
+## Автоматический деплой из GitHub Actions
+
+В репозитории есть `.github/workflows/deploy.yml`. Добавьте секреты:
+
+| Секрет | Где взять |
+|---|---|
+| `CLOUDFLARE_API_TOKEN` | Dashboard → My Profile → API Tokens → Custom token |
+| `CLOUDFLARE_ACCOUNT_ID` | Workers & Pages → справа в панели |
+
+Права токена:
+
+- Account → Workers Scripts → Edit
+- Account → Workers KV Storage → Edit
+- Account → Account Settings → Read
+
+После этого каждый push в `main` будет проверять типы и деплоить.
+
+## Локальная разработка
+
+```bash
+cp .dev.vars.example .dev.vars
+# заполнить TELEGRAM_BOT_TOKEN, WEBHOOK_SECRET, ключи
+npm run dev
+```
+
+Локальный вебхук Telegram не увидит без туннеля, поэтому проще посылать апдейты
+curl-ом:
+
+```bash
+curl -X POST http://localhost:8787/webhook \
+  -H 'x-telegram-bot-api-secret-token: <WEBHOOK_SECRET>' \
+  -H 'content-type: application/json' \
+  -d '{"update_id":1,"message":{"message_id":1,"from":{"id":1},"chat":{"id":1,"type":"private"},"date":1,"text":"/status"}}'
+```
+
+## Частые проблемы
+
+| Симптом | Причина | Что делать |
+|---|---|---|
+| Бот молчит после `/start` | админ не задан | `/whoami`, вписать ID в `ADMIN_USER_ID` |
+| `chat not found` при `setMyCommands` | с ботом ещё не начинали диалог | нажать Start |
+| `403 Attention Required` от провайдера | провайдер режет IP-пул Cloudflare | направить `PACKET_BASE_URL` на свой релей/шим |
+| Пустой ответ модели | бюджет ушёл на «размышления» | `/think off` |
+| Ответ обрезан | упёрлись в `maxout` | поднять `/maxout` или написать «продолжи» |
+| `can't parse entities` | неподдерживаемая разметка | бот сам откатывается на текст; сообщите пример |
+| Webhook 401 в логах Telegram | не совпадает `WEBHOOK_SECRET` | перевыпустить секрет и вызвать `/setup` |

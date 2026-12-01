@@ -1,0 +1,43 @@
+# Cloudflare Workers, free plan.
+# После `wrangler kv namespace create STATE` подставьте выданный id ниже.
+
+name = "tg-llm-bot"
+main = "src/index.ts"
+compatibility_date = "2025-06-01"
+workers_dev = true
+
+[observability]
+enabled = true
+
+[vars]
+# Провайдер по умолчанию: packet | nvidia
+DEFAULT_PROVIDER = "packet"
+
+# Админ бота: числовой Telegram ID. Узнать: напишите боту /whoami.
+# Пока пусто — можно задать ADMIN_USERNAME, но ID надёжнее.
+ADMIN_USER_ID = "6955710135"
+ADMIN_USERNAME = ""
+
+# Дополнительные пользователи с доступом (через запятую).
+# Остальным доступ выдаётся заявкой: админу приходит сообщение с кнопками.
+ALLOWED_USERS = ""
+
+# Сколько ждать один сегмент генерации, мс. Сегмент ~8192 токенов ≈ 55 с,
+# запас до 3 минут на медленный поток.
+LLM_TIMEOUT_MS = "180000"
+
+[[durable_objects.bindings]]
+name = "RUNNER"
+class_name = "ChatRunner"
+
+[[durable_objects.bindings]]
+name = "LIMITER"
+class_name = "Limiter"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ChatRunner", "Limiter"]
+
+[[kv_namespaces]]
+binding = "STATE"
+id = "a5ab4a0946624c8ca4c839496ac0ad42"

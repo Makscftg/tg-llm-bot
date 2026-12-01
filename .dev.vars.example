@@ -1,0 +1,28 @@
+# Скопируйте в .dev.vars для локальной разработки (wrangler dev).
+# В продакшене эти значения ставятся через `wrangler secret put` или в dashboard.
+
+# Токен от @BotFather
+TELEGRAM_BOT_TOKEN=123456789:AA...
+
+# Случайная строка, минимум 32 символа: openssl rand -hex 24
+# Она же передаётся Telegram как secret_token и проверяется в заголовке вебхука.
+WEBHOOK_SECRET=
+
+# Мастер-ключ для шифрования API-ключей в KV: openssl rand -base64 32
+# Если не задан — выводится из TELEGRAM_BOT_TOKEN (хуже, но работать будет).
+MASTER_KEY=
+
+# Админ бота. Узнать свой ID: отправить боту /whoami.
+ADMIN_USER_ID=
+ADMIN_USERNAME=
+
+# Дополнительные ID через запятую (необязательно)
+ALLOWED_USERS=
+
+# Ключи провайдеров. Можно задать здесь либо потом через команду /key в боте.
+PACKET_API_KEY=
+NVIDIA_API_KEY=
+
+# Переопределение базовых URL (безопасно оставить пустыми)
+PACKET_BASE_URL=https://api.packet.ai/v1
+NVIDIA_BASE_URL=https://integrate.api.nvidia.com/v1

@@ -1,0 +1,241 @@
+import type { Env } from './types'
+import { markdownToHtml } from './markdown'
+
+export class TelegramError extends Error {
+  constructor(
+    public method: string,
+    public status: number,
+    public description: string,
+  ) {
+    super(`${method}: ${status} ${description}`)
+  }
+}
+
+export async function tgCall<T = unknown>(env: Env, method: string, payload: Record<string, unknown> = {}): Promise<T> {
+  const base = (env.TELEGRAM_API_BASE || 'https://api.telegram.org').replace(/\/+$/, '')
+  const res = await fetch(`${base}/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+
+  let body: { ok?: boolean; result?: T; description?: string } = {}
+  try {
+    body = (await res.json()) as typeof body
+  } catch {
+    /* ignore */
+  }
+
+  if (!res.ok || !body.ok) {
+    throw new TelegramError(method, res.status, body.description ?? 'unknown error')
+  }
+  return body.result as T
+}
+
+/** Телеграм режет сообщения длиннее 4096 символов — режем по абзацам/строкам. */
+export function chunkText(text: string, limit = 3800): string[] {
+  const out: string[] = []
+  let rest = text
+
+  while (rest.length > limit) {
+    let cut = rest.lastIndexOf('\n\n', limit)
+    if (cut < limit * 0.4) cut = rest.lastIndexOf('\n', limit)
+    if (cut < limit * 0.4) cut = rest.lastIndexOf(' ', limit)
+    if (cut < limit * 0.4) cut = limit
+    out.push(rest.slice(0, cut).trimEnd())
+    rest = rest.slice(cut).trimStart()
+  }
+  if (rest.length > 0) out.push(rest)
+  return out
+}
+
+/** Отправка «как есть», без разметки. */
+export async function sendPlain(
+  env: Env,
+  chatId: number,
+  text: string,
+  opts: { replyTo?: number; keyboard?: unknown; limit?: number } = {},
+): Promise<number | null> {
+  let lastId: number | null = null
+  const parts = chunkText(text, opts.limit ?? 3800)
+  for (let i = 0; i < parts.length; i++) {
+    try {
+      const res = await tgCall<{ message_id: number }>(env, 'sendMessage', {
+        chat_id: chatId,
+        text: parts[i],
+        disable_web_page_preview: true,
+        ...(opts.keyboard ? { reply_markup: opts.keyboard } : {}),
+        ...(opts.replyTo && i === 0 ? { reply_to_message_id: opts.replyTo } : {}),
+      })
+      lastId = res?.message_id ?? lastId
+    } catch (e) {
+      console.error('sendMessage failed', e)
+      return lastId
+    }
+  }
+  return lastId
+}
+
+/**
+ * Отправка markdown: конвертируем в Telegram HTML. Если Telegram не принял
+ * разметку — отправляем тот же кусок обычным текстом, не теряя ответ.
+ */
+export async function sendMessage(
+  env: Env,
+  chatId: number,
+  markdown: string,
+  opts: { replyTo?: number; keyboard?: unknown } = {},
+): Promise<number | null> {
+  let lastId: number | null = null
+  // конвертируем по кускам, чтобы разрезать markdown, а не HTML-теги
+  const parts = chunkText(markdown, 3000)
+
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]!
+    const html = markdownToHtml(part)
+    const base = {
+      chat_id: chatId,
+      disable_web_page_preview: true,
+      ...(opts.keyboard ? { reply_markup: opts.keyboard } : {}),
+      ...(opts.replyTo && i === 0 ? { reply_to_message_id: opts.replyTo } : {}),
+    }
+
+    if (html.length <= 4000) {
+      try {
+        const res = await tgCall<{ message_id: number }>(env, 'sendMessage', {
+          ...base,
+          text: html,
+          parse_mode: 'HTML',
+        })
+        lastId = res?.message_id ?? lastId
+        continue
+      } catch (e) {
+        console.error('sendHTML failed, fallback to plain', e)
+      }
+    }
+
+    // слишком длинный HTML или отказ разметки — plain text
+    const fallbackParts = chunkText(part, 3800)
+    for (const fp of fallbackParts) {
+      try {
+        const res = await tgCall<{ message_id: number }>(env, 'sendMessage', { ...base, text: fp })
+        lastId = res?.message_id ?? lastId
+      } catch (e) {
+        console.error('sendMessage fallback failed', e)
+        return lastId
+      }
+    }
+  }
+  return lastId
+}
+
+/**
+ * Правка сообщения. Для стриминга передаём plain=true (HTML недописанной
+ * markdown ломается на полуслове), финал — с разметкой.
+ */
+export async function editMessage(
+  env: Env,
+  chatId: number,
+  messageId: number,
+  text: string,
+  opts: { html?: boolean; keyboard?: unknown; plain?: boolean } = {},
+): Promise<boolean> {
+  const base = {
+    chat_id: chatId,
+    message_id: messageId,
+    disable_web_page_preview: true,
+    ...(opts.keyboard ? { reply_markup: opts.keyboard } : {}),
+  }
+
+  const asHtml = opts.html && !opts.plain
+  const body = asHtml ? markdownToHtml(text) : text
+
+  try {
+    await tgCall(env, 'editMessageText', { ...base, text: body.slice(0, 4000), ...(asHtml ? { parse_mode: 'HTML' } : {}) })
+    return true
+  } catch (e) {
+    // «message is not modified» — не ошибка для нас
+    const msg = e instanceof Error ? e.message : String(e)
+    if (msg.includes('message is not modified')) return true
+    console.error('editMessage failed', msg)
+
+    if (asHtml) {
+      try {
+        await tgCall(env, 'editMessageText', { ...base, text: text.slice(0, 4000) })
+        return true
+      } catch {
+        /* ниже сообщим false */
+      }
+    }
+    return false
+  }
+}
+
+/**
+ * Отправка файла. Telegram принимает multipart/form-data, FormData в Workers есть.
+ * caption ограничен 1024 символами, parse_mode — HTML.
+ */
+export async function sendDocument(
+  env: Env,
+  chatId: number,
+  filename: string,
+  content: string,
+  opts: { caption?: string; mime?: string } = {},
+): Promise<number | null> {
+  const base = (env.TELEGRAM_API_BASE || 'https://api.telegram.org').replace(/\/+$/, '')
+  const form = new FormData()
+  form.append('chat_id', String(chatId))
+  form.append(
+    'document',
+    new Blob([content], { type: opts.mime ?? 'text/markdown; charset=utf-8' }),
+    filename,
+  )
+  if (opts.caption) {
+    form.append('caption', opts.caption.slice(0, 1024))
+    form.append('parse_mode', 'HTML')
+  }
+
+  try {
+    const res = await fetch(`${base}/bot${env.TELEGRAM_BOT_TOKEN}/sendDocument`, {
+      method: 'POST',
+      body: form,
+    })
+    const body = (await res.json()) as { ok?: boolean; result?: { message_id: number }; description?: string }
+    if (!res.ok || !body.ok) {
+      console.error('sendDocument failed', body.description)
+      return null
+    }
+    return body.result?.message_id ?? null
+  } catch (e) {
+    console.error('sendDocument error', e)
+    return null
+  }
+}
+
+export async function sendTyping(env: Env, chatId: number): Promise<void> {
+  try {
+    await tgCall(env, 'sendChatAction', { chat_id: chatId, action: 'typing' })
+  } catch {
+    /* не критично */
+  }
+}
+
+export async function answerCallback(env: Env, id: string, text?: string): Promise<void> {
+  try {
+    await tgCall(env, 'answerCallbackQuery', { callback_query_id: id, ...(text ? { text } : {}) })
+  } catch {
+    /* не критично */
+  }
+}
+
+export async function deleteMessage(env: Env, chatId: number, messageId: number): Promise<void> {
+  try {
+    await tgCall(env, 'deleteMessage', { chat_id: chatId, message_id: messageId })
+  } catch {
+    /* в группах может не хватить прав — не критично */
+  }
+}
+
+export function escapeHtml(s: string): string {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+}

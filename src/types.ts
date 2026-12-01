@@ -1,0 +1,177 @@
+export interface Env {
+  /** KV namespace: состояние чатов, ключи, кэш моделей */
+  STATE: KVNamespace
+
+  TELEGRAM_BOT_TOKEN: string
+  /** Переопределение для локального Bot API / тестов */
+  TELEGRAM_API_BASE?: string
+
+  /** Очередь генерации: одна «комната» на чат */
+  RUNNER: DurableObjectNamespace
+  /** Пропускная способность провайдеров (1 запрос/сек у NVIDIA) */
+  LIMITER: DurableObjectNamespace
+  WEBHOOK_SECRET: string
+  MASTER_KEY?: string
+
+  ALLOWED_USERS?: string
+  /** Явный админ: числовой Telegram ID (приоритет) */
+  ADMIN_USER_ID?: string
+  /** Фолбэк, если ID неизвестен: @username без @ */
+  ADMIN_USERNAME?: string
+  DEFAULT_PROVIDER?: string
+  LLM_TIMEOUT_MS?: string
+
+  PACKET_API_KEY?: string
+  PACKET_BASE_URL?: string
+  PACKET_DEFAULT_MODEL?: string
+  NVIDIA_API_KEY?: string
+  NVIDIA_BASE_URL?: string
+  NVIDIA_DEFAULT_MODEL?: string
+}
+
+/* ---------- Telegram: только то, что реально используется ---------- */
+
+export interface TgUser {
+  id: number
+  is_bot?: boolean
+  first_name?: string
+  username?: string
+}
+
+export interface TgChat {
+  id: number
+  type: 'private' | 'group' | 'supergroup' | 'channel'
+  title?: string
+}
+
+export interface TgMessage {
+  message_id: number
+  from?: TgUser
+  chat: TgChat
+  date: number
+  text?: string
+}
+
+export interface TgCallbackQuery {
+  id: string
+  from: TgUser
+  message?: TgMessage
+  data?: string
+}
+
+export interface TgUpdate {
+  update_id: number
+  message?: TgMessage
+  callback_query?: TgCallbackQuery
+}
+
+/* ---------- Состояние чата ---------- */
+
+export type Role = 'user' | 'assistant'
+
+export interface ChatMsg {
+  role: Role
+  content: string
+  ts: number
+}
+
+export interface UsageTotals {
+  prompt: number
+  completion: number
+  requests: number
+}
+
+/** Уровень «размышлений» модели */
+export type ThinkLevel = 'off' | 'low' | 'medium' | 'high'
+
+/** Настройки пользователя, общие для всех его диалогов. */
+export interface UserState {
+  provider: string
+  /**
+   * Выбранная модель для каждого провайдера: provider → model id.
+   * Разделение провайдера и модели: переключение провайдера не сбрасывает
+   * выбор модели у остальных.
+   */
+  models: Record<string, string>
+  /** id текущего диалога */
+  current: string | null
+  /** Уровень «размышлений» модели */
+  thinking?: ThinkLevel
+  /** Потолок токенов в ответе (админ может поднять до 200 000) */
+  maxOut?: number
+  /** Сколько токенов истории уходит во вход */
+  maxCtx?: number
+  /** Разрешить большие ответы без подтверждения (/big on) */
+  big?: boolean
+  /** Бюджет «размышлений» по уровням, если задан вручную (админ) */
+  thinkBudgets?: Partial<Record<'low' | 'medium' | 'high', number>>
+  /** Список диалогов (краткие карточки), новые сверху */
+  dialogs: DialogMeta[]
+  /** Дедуп повторных апдейтов Telegram */
+  lastUpdateId?: number
+  createdAt: number
+  updatedAt: number
+}
+
+export interface DialogMeta {
+  id: string
+  title: string
+  createdAt: number
+}
+
+/** Один диалог = одна ветка контекста со своей историей и системным промптом. */
+export interface Dialog {
+  id: string
+  title: string
+  system: string | null
+  /** Рабочий контекст (последние сообщения), не архив переписки */
+  messages: ChatMsg[]
+  usage: UsageTotals
+  lastUsage?: { prompt: number; completion: number; at: number; cached?: number }
+  /**
+   * Окно последних обработанных update_id.
+   * Именно окно, а не «максимальный id»: Telegram может переотправить
+   * старый апдейт, а сравнивать по максимуму нельзя — id не монотонны
+   * между ботами и перезапусками.
+   */
+  recentUpdateIds?: number[]
+  createdAt: number
+  updatedAt: number
+}
+
+/* ---------- LLM ---------- */
+
+export interface ToolCall {
+  id: string
+  type: 'function'
+  function: { name: string; arguments: string }
+}
+
+export interface ToolSpec {
+  type: 'function'
+  function: {
+    name: string
+    description: string
+    parameters: Record<string, unknown>
+  }
+}
+
+export type ApiMessage =
+  | { role: 'system' | 'user'; content: string }
+  | { role: 'assistant'; content: string | null; tool_calls?: ToolCall[] }
+  | { role: 'tool'; tool_call_id: string; content: string }
+
+export interface ChatResult {
+  text: string
+  toolCalls: ToolCall[]
+  usage?: {
+    prompt_tokens?: number
+    completion_tokens?: number
+    total_tokens?: number
+    prompt_tokens_details?: { cached_tokens?: number }
+  }
+  /** stop — норма, length — упёрлись в max_tokens */
+  finishReason?: string
+  /** reasoning_content — «размышления», в диалог не попадают */
+  reasoning?: string
+}
