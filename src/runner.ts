@@ -417,9 +417,11 @@ export class ChatRunner {
 
     const toolsAvailable = job.web === true && toolSpecs().length > 0
     if (toolsAvailable) {
+      const before = job.textSoFar
       const res = await this.runToolLoop(job, def.baseUrl, apiKey, system, segmentTokens, extraBody)
       this.addUsage(job, res)
-      job.textSoFar = (job.textSoFar + res.text).trimEnd()
+      // стрим уже писал в job.textSoFar: не складываем ответ дважды
+      job.textSoFar = (before + res.text).trimEnd()
       job.finishReason = res.finishReason
       return { more: false }
     }
@@ -514,21 +516,33 @@ export class ChatRunner {
         clearTimeout(timer)
       }
 
-      // packet.ai: stream + tools иногда теряет и текст, и вызовы
+      // packet.ai: stream + tools иногда теряет и текст, и вызовы.
+      // Повторяем без инструментов, но ВСЁ ЕЩЁ стримом — иначе на длинных
+      // файлах пользователь терял и стриминг, и размышления.
       if (!res.text && res.toolCalls.length === 0 && res.finishReason !== 'length') {
-        res = await completeChat({
-          baseUrl,
-          apiKey,
-          model: job.model,
-          messages,
-          tools,
-          maxTokens,
-          extraBody,
-        })
-        this.appendReasoning(job, res.reasoning ?? '')
-      } else {
-        this.appendReasoning(job, res.reasoning ?? '')
+        try {
+          res = await streamChat({
+            baseUrl,
+            apiKey,
+            model: job.model,
+            messages,
+            maxTokens,
+            extraBody,
+            ...this.streamHandlers(job, base),
+          })
+        } catch {
+          res = await completeChat({
+            baseUrl,
+            apiKey,
+            model: job.model,
+            messages,
+            maxTokens,
+            extraBody,
+          })
+        }
       }
+
+      this.appendReasoning(job, res.reasoning ?? '')
 
       if (res.usage) usage = mergeUsage(usage, res.usage)
       if (res.finishReason) finishReason = res.finishReason
