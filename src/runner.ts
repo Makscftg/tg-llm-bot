@@ -1,4 +1,4 @@
-import type { ApiMessage, ChatMsg, ChatResult, ContentPart, Env, ThinkLevel } from './types'
+import type { ApiMessage, ChatMsg, ChatResult, ContentPart, Env, ThinkLevel, ToolCall } from './types'
 import { loadDialog, loadImage, resolveApiKey, saveDialog, titleFrom } from './store'
 import { getProviders } from './providers'
 import { streamChat, completeChat, humanizeLlmError } from './llm'
@@ -432,64 +432,23 @@ export class ChatRunner {
     const streamTimer = setTimeout(() => controller.abort(), segmentTimeout)
     const base = job.textSoFar
 
-    let edits = 0
-    let lastEdit = 0
-    let reasoningPlaceholder = job.reasoning ? job.reasoningId : undefined
+    let result: ChatResult
+    try {
+      result = await streamChat({
+        baseUrl: def.baseUrl,
+        apiKey,
+        model: job.model,
+        messages: await this.buildMessages(job, system),
+        maxTokens: segmentTokens,
+        extraBody,
+        signal: controller.signal,
+        ...this.streamHandlers(job, base),
+      })
+    } finally {
+      clearTimeout(streamTimer)
+    }
 
-    const result = await streamChat({
-      baseUrl: def.baseUrl,
-      apiKey,
-      model: job.model,
-      messages: await this.buildMessages(job, system),
-      maxTokens: segmentTokens,
-      extraBody,
-      signal: controller.signal,
-      onDelta: async (segText) => {
-        if (this.cancelled.has(job.id)) throw new CancelledSignal()
-
-        const full = base + segText
-        job.textSoFar = full
-        const now = Date.now()
-
-        if (!job.previewId) {
-          job.previewId = (await sendPlain(this.env, job.chatId, this.previewText(full))) ?? undefined
-          lastEdit = now
-          return
-        }
-        if (edits >= MAX_PREVIEW_EDITS || now - lastEdit < PREVIEW_EVERY_MS) return
-
-        lastEdit = now
-        edits++
-        await editMessage(this.env, job.chatId, job.previewId, this.previewText(full), { plain: true })
-      },
-      onReasoning: async (fullReasoning) => {
-        if (job.think === 'off') return
-        const now = Date.now()
-        if (!reasoningPlaceholder) {
-          reasoningPlaceholder = (await sendPlain(
-            this.env,
-            job.chatId,
-            `🧠 Размышления нейросети… ${fullReasoning.length} символов`,
-          )) ?? undefined
-          job.reasoningId = reasoningPlaceholder
-          return
-        }
-        if (edits >= MAX_PREVIEW_EDITS || now - lastEdit < PREVIEW_EVERY_MS) return
-        lastEdit = now
-        edits++
-        await editMessage(
-          this.env,
-          job.chatId,
-          reasoningPlaceholder,
-          `🧠 Размышления нейросети… ${fullReasoning.length} символов`,
-          { plain: true },
-        )
-      },
-    })
-
-    clearTimeout(streamTimer)
-
-    job.reasoning += result.reasoning ?? ''
+    this.appendReasoning(job, result.reasoning ?? '')
     job.textSoFar = (base + result.text).trimEnd()
     job.finishReason = result.finishReason
     job.segments++
@@ -504,8 +463,14 @@ export class ChatRunner {
   }
 
   /**
-   * Цикл «модель → инструменты → модель». Нужен для интернета: сначала
-   * web_search, потом open_url, потом ответ со ссылками.
+   * Цикл «модель → инструменты → модель» — со стримингом.
+   *
+   * Раньше здесь был только completeChat (без стрима), из-за чего при
+   * включённом интернете пропадали и стриминг, и размышления. Теперь каждый
+   * раунд стримится, а reasoning собирается в общий файл.
+   *
+   * Оговорка про packet.ai: у него stream + tools иногда возвращает пустой
+   * content без tool_calls. Такой раунд повторяем без стрима.
    */
   private async runToolLoop(
     job: Job,
@@ -517,6 +482,8 @@ export class ChatRunner {
   ): Promise<ChatResult> {
     const messages = await this.buildMessages(job, system)
     const tools = toolSpecs()
+    const base = job.textSoFar
+
     let usage: ChatResult['usage']
     let finishReason: string | undefined
     let calls = 0
@@ -524,24 +491,60 @@ export class ChatRunner {
     for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
       if (this.cancelled.has(job.id)) throw new CancelledSignal()
 
-      const res = await completeChat({
-        baseUrl,
-        apiKey,
-        model: job.model,
-        messages,
-        tools,
-        maxTokens,
-        extraBody,
-      })
+      await this.throttle(job)
 
-      if (res.usage) {
-        // суммируем расход по всем раундам, иначе статистика врёт в меньшую сторону
-        usage = mergeUsage(usage, res.usage)
+      const controller = new AbortController()
+      const segmentTimeout = Math.max(30_000, Number(this.env.LLM_TIMEOUT_MS || 180_000))
+      const timer = setTimeout(() => controller.abort(), segmentTimeout)
+
+      let res: ChatResult
+      try {
+        res = await streamChat({
+          baseUrl,
+          apiKey,
+          model: job.model,
+          messages,
+          tools,
+          maxTokens,
+          extraBody,
+          signal: controller.signal,
+          ...this.streamHandlers(job, base),
+        })
+      } finally {
+        clearTimeout(timer)
       }
+
+      // packet.ai: stream + tools иногда теряет и текст, и вызовы
+      if (!res.text && res.toolCalls.length === 0 && res.finishReason !== 'length') {
+        res = await completeChat({
+          baseUrl,
+          apiKey,
+          model: job.model,
+          messages,
+          tools,
+          maxTokens,
+          extraBody,
+        })
+        this.appendReasoning(job, res.reasoning ?? '')
+      } else {
+        this.appendReasoning(job, res.reasoning ?? '')
+      }
+
+      if (res.usage) usage = mergeUsage(usage, res.usage)
       if (res.finishReason) finishReason = res.finishReason
 
       if (res.toolCalls.length === 0) {
         return { text: res.text, toolCalls: [], usage, finishReason }
+      }
+
+      // промежуточный текст отбрасываем: это преамбула «сейчас поищу»
+      job.textSoFar = base
+      const status = this.toolStatus(res.toolCalls)
+      if (job.previewId) {
+        await editMessage(this.env, job.chatId, job.previewId, status, { plain: true })
+      } else {
+        // без превью пользователь не должен сидеть в тишине
+        job.previewId = (await sendPlain(this.env, job.chatId, status)) ?? undefined
       }
 
       messages.push({ role: 'assistant', content: res.text || null, tool_calls: res.toolCalls })
@@ -576,6 +579,65 @@ export class ChatRunner {
       usage,
       finishReason,
     }
+  }
+
+  /** Колбэки стрима: превью текста и счётчик размышлений. */
+  private streamHandlers(job: Job, base: string, reasoningSoFar = job.reasoning.length) {
+    let edits = 0
+    let lastEdit = 0
+    let reasoningEdits = 0
+    let lastReasoningEdit = 0
+
+    return {
+      onDelta: async (segText: string) => {
+        if (this.cancelled.has(job.id)) throw new CancelledSignal()
+
+        const full = base + segText
+        job.textSoFar = full
+        const now = Date.now()
+
+        if (!job.previewId) {
+          job.previewId = (await sendPlain(this.env, job.chatId, this.previewText(full))) ?? undefined
+          lastEdit = now
+          return
+        }
+        if (edits >= MAX_PREVIEW_EDITS || now - lastEdit < PREVIEW_EVERY_MS) return
+
+        lastEdit = now
+        edits++
+        await editMessage(this.env, job.chatId, job.previewId, this.previewText(full), { plain: true })
+      },
+
+      onReasoning: async (fullReasoning: string) => {
+        if (job.think === 'off') return
+        const now = Date.now()
+        // считаем суммарно по всем раундам, иначе счётчик «скачет» назад
+        const total = reasoningSoFar + fullReasoning.length
+        const text = `🧠 Размышления нейросети… ${total} символов`
+
+        if (!job.reasoningId) {
+          job.reasoningId = (await sendPlain(this.env, job.chatId, text)) ?? undefined
+          lastReasoningEdit = now
+          return
+        }
+        if (reasoningEdits >= MAX_PREVIEW_EDITS || now - lastReasoningEdit < PREVIEW_EVERY_MS) return
+
+        lastReasoningEdit = now
+        reasoningEdits++
+        await editMessage(this.env, job.chatId, job.reasoningId, text, { plain: true })
+      },
+    }
+  }
+
+  private appendReasoning(job: Job, delta: string): void {
+    if (!delta) return
+    job.reasoning += delta
+  }
+
+  private toolStatus(calls: ToolCall[]): string {
+    const names = calls.map((c) => c.function.name)
+    if (names.some((n) => n === 'open_url')) return '📄 Открываю страницу…'
+    return '🔎 Ищу в интернете…'
   }
 
   private previewText(full: string): string {

@@ -78,6 +78,7 @@ export async function completeChat(opts: ChatOptions): Promise<ChatResult> {
     toolCalls: Array.isArray(message.tool_calls) ? message.tool_calls : [],
     usage: json?.usage,
     finishReason: choice?.finish_reason,
+    reasoning: typeof message.reasoning_content === 'string' ? message.reasoning_content : '',
   }
 }
 
@@ -115,6 +116,8 @@ export async function streamChat(
   let reasoning = ''
   let usage: ChatResult['usage']
   let finishReason: string | undefined
+  /** tool_calls приходят кусками: id и имя в первом, аргументы по частям */
+  const toolAcc = new Map<number, { id?: string; name?: string; args: string }>()
 
   while (true) {
     const { done, value } = await reader.read()
@@ -152,11 +155,32 @@ export async function streamChat(
         if (opts.onDelta) await opts.onDelta(text)
       }
 
+      const toolDeltas = choice?.delta?.tool_calls
+      if (Array.isArray(toolDeltas)) {
+        for (const td of toolDeltas) {
+          const idx = typeof td?.index === 'number' ? td.index : toolAcc.size
+          const entry = toolAcc.get(idx) ?? { args: '' }
+          if (typeof td?.id === 'string') entry.id = td.id
+          if (typeof td?.function?.name === 'string') entry.name = td.function.name
+          if (typeof td?.function?.arguments === 'string') entry.args += td.function.arguments
+          toolAcc.set(idx, entry)
+        }
+      }
+
       if (chunk?.usage) usage = chunk.usage
     }
   }
 
-  return { text: text.trim(), toolCalls: [], usage, finishReason, reasoning }
+  const toolCalls: ToolCall[] = [...toolAcc.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .filter(([, v]) => v.name)
+    .map(([idx, v]) => ({
+      id: v.id ?? `call_${idx}`,
+      type: 'function' as const,
+      function: { name: v.name!, arguments: v.args || '{}' },
+    }))
+
+  return { text: text.trim(), toolCalls, usage, finishReason, reasoning }
 }
 
 export interface ModelsResult {
