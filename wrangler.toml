@@ -33,6 +33,10 @@ ALLOWED_USERS = ""
 # запас до 3 минут на медленный поток.
 LLM_TIMEOUT_MS = "180000"
 
+# Workers AI — бесплатный тир: расшифровка голоса через Whisper
+[ai]
+binding = "AI"
+
 [[durable_objects.bindings]]
 name = "RUNNER"
 class_name = "ChatRunner"

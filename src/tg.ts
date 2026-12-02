@@ -271,6 +271,37 @@ export function sniffMime(bytes: Uint8Array): string | null {
 }
 
 /**
+ * Скачивает файл как байты — для аудио и документов, где MIME не важен.
+ */
+export async function downloadRaw(
+  env: Env,
+  fileId: string,
+  maxBytes = 20 * 1024 * 1024,
+): Promise<{ bytes: Uint8Array; size: number } | { error: string }> {
+  const base = (env.TELEGRAM_API_BASE || 'https://api.telegram.org').replace(/\/+$/, '')
+  const fileUrlBase = `${base}/file/bot${env.TELEGRAM_BOT_TOKEN}/`
+
+  try {
+    const info = await tgCall<{ file_path?: string; file_size?: number }>(env, 'getFile', { file_id: fileId })
+    if (!info?.file_path) return { error: 'Telegram не отдал путь к файлу' }
+    if (info.file_size && info.file_size > maxBytes) {
+      return { error: `файл больше ${Math.round(maxBytes / 1024 / 1024)} МБ` }
+    }
+
+    const res = await fetch(`${fileUrlBase}${info.file_path}`)
+    if (!res.ok) return { error: `не удалось скачать файл (${res.status})` }
+
+    const bytes = new Uint8Array(await res.arrayBuffer())
+    if (bytes.byteLength > maxBytes) {
+      return { error: `файл больше ${Math.round(maxBytes / 1024 / 1024)} МБ` }
+    }
+    return { bytes, size: bytes.byteLength }
+  } catch (e) {
+    return { error: e instanceof Error ? e.message : String(e) }
+  }
+}
+
+/**
  * Приводит сохранённый data URL к картинке: старые записи могли попасть
  * в KV с application/octet-stream.
  */

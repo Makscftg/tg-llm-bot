@@ -15,6 +15,8 @@ import { completeChat, humanizeLlmError } from './llm'
 import { TEST_IMAGE } from './testimage'
 import { normalizeImageDataUrl } from './tg'
 import { fetchPage, isHtml } from './webtools'
+import { base64ToBytes } from './audio'
+import { classifyFile, extractFile } from './files'
 import { extractReadable } from './extract'
 
 const json = (data: unknown, status = 200) =>
@@ -128,6 +130,123 @@ export default {
         })
       } catch (e) {
         return json({ ok: false, provider, error: String(e), ms: Date.now() - t0 }, 502)
+      }
+    }
+
+    /**
+     * Проверка извлечения текста из файла:
+     *   /debug/file?secret=...&name=test.pdf&b64=<base64>
+     */
+    if (request.method === 'GET' && url.pathname === '/debug/file') {
+      if (!env.WEBHOOK_SECRET || url.searchParams.get('secret') !== env.WEBHOOK_SECRET) {
+        return json({ ok: false, error: 'forbidden' }, 403)
+      }
+      const b64 = url.searchParams.get('b64')
+      const name = url.searchParams.get('name') || 'file.txt'
+      if (!b64) return json({ ok: false, error: 'b64 required' }, 400)
+
+      const profile = classifyFile(name, '')
+      try {
+        const bytes = base64ToBytes(b64)
+        const out = await extractFile(bytes, profile)
+        return json({
+          ok: true,
+          kind: profile.kind,
+          label: out.label,
+          pages: out.pages ?? null,
+          truncated: out.truncated,
+          chars: out.text.length,
+          text: out.text.slice(0, 800),
+        })
+      } catch (e) {
+        return json({ ok: false, kind: profile.kind, error: String(e) }, 502)
+      }
+    }
+
+    /**
+     * Проверка голосового пайплайна:
+     *   /debug/voice?secret=...&text=привет
+     * Генерирует речь через Workers AI и сразу расшифровывает её Whisper.
+     */
+    if (request.method === 'GET' && url.pathname === '/debug/voice') {
+      if (!env.WEBHOOK_SECRET || url.searchParams.get('secret') !== env.WEBHOOK_SECRET) {
+        return json({ ok: false, error: 'forbidden' }, 403)
+      }
+      // если передан wav=<base64>, проверяем Whisper напрямую (без TTS)
+      const wav = url.searchParams.get('wav')
+      if (wav) {
+        try {
+          const bytes = base64ToBytes(wav)
+          const asr = (await env.AI.run('@cf/openai/whisper', { audio: [...bytes] })) as any
+          return json({ ok: true, path: 'direct', audioBytes: bytes.length, heard: asr?.text ?? null, raw: asr })
+        } catch (e) {
+          return json({ ok: false, path: 'direct', error: String(e) }, 502)
+        }
+      }
+
+      const phrase = url.searchParams.get('text') || 'Привет, это проверка расшифровки.'
+
+      if (url.searchParams.get('tts') === 'aura') {
+        try {
+          const stream = (await env.AI.run('@cf/deepgram/aura-1', {
+            text: phrase,
+            speaker: 'angus',
+            encoding: 'opus',
+            container: 'ogg',
+          })) as unknown as ReadableStream
+
+          const chunks: Uint8Array[] = []
+          const reader = stream.getReader()
+          for (;;) {
+            const { done, value } = await reader.read()
+            if (done) break
+            if (value) chunks.push(value as Uint8Array)
+          }
+          const total = chunks.reduce((n, c) => n + c.byteLength, 0)
+          const ogg = new Uint8Array(total)
+          let off = 0
+          for (const c of chunks) { ogg.set(c, off); off += c.byteLength }
+
+          const magic = String.fromCharCode(...ogg.slice(0, 4))
+          const asr = (await env.AI.run('@cf/openai/whisper', { audio: Array.from(ogg) })) as any
+
+          return json({
+            ok: true,
+            source: 'aura-1 ogg/opus',
+            phrase,
+            audioBytes: ogg.length,
+            magic,
+            heard: asr?.text ?? null,
+          })
+        } catch (e) {
+          return json({ ok: false, source: 'aura-1', error: String(e) }, 502)
+        }
+      }
+      const t0 = Date.now()
+
+      try {
+        const tts = (await env.AI.run('@cf/myshell-ai/melotts', {
+          prompt: phrase,
+          lang: 'ru',
+        })) as { audio?: string }
+
+        if (!tts?.audio) return json({ ok: false, step: 'tts', error: 'нет аудио в ответе' }, 502)
+
+        const audioBytes = base64ToBytes(tts.audio)
+        const asr = (await env.AI.run('@cf/openai/whisper', {
+          audio: [...audioBytes],
+        })) as { text?: string; transcription?: string; word_count?: number }
+
+        return json({
+          ok: true,
+          ms: Date.now() - t0,
+          phrase,
+          audioBytes: audioBytes.length,
+          heard: asr?.text ?? asr?.transcription ?? null,
+          wordCount: asr?.word_count ?? null,
+        })
+      } catch (e) {
+        return json({ ok: false, error: String(e), ms: Date.now() - t0 }, 502)
       }
     }
 

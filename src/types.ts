@@ -6,6 +6,9 @@ export interface Env {
   /** Переопределение для локального Bot API / тестов */
   TELEGRAM_API_BASE?: string
 
+  /** Workers AI: расшифровка голоса */
+  AI: Ai
+
   /** Очередь генерации: одна «комната» на чат */
   RUNNER: DurableObjectNamespace
   /** Пропускная способность провайдеров (1 запрос/сек у NVIDIA) */
@@ -63,6 +66,14 @@ export interface TgDocument {
   file_size?: number
 }
 
+export interface TgVoice {
+  file_id: string
+  file_unique_id: string
+  duration: number
+  mime_type?: string
+  file_size?: number
+}
+
 export interface TgMessage {
   message_id: number
   from?: TgUser
@@ -72,6 +83,8 @@ export interface TgMessage {
   caption?: string
   photo?: TgPhotoSize[]
   document?: TgDocument
+  voice?: TgVoice
+  audio?: TgVoice & { title?: string; performer?: string }
 }
 
 export interface TgCallbackQuery {

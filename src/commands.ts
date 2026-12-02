@@ -4,6 +4,7 @@ import { getProviders, isFreeModel } from './providers'
 import { fetchModels, humanizeLlmError } from './llm'
 import { isChatModel, visionByName } from './providers'
 import { adminId, approveUser, isAdmin, listAccess, removeUser, rejectUser } from './access'
+import { showHelp, showStart } from './help'
 import {
   resolveLimits,
   formatNumber,
@@ -48,31 +49,18 @@ import {
 } from './store'
 
 export const BOT_COMMANDS = [
+  { command: 'start', description: 'Начать заново' },
+  { command: 'help', description: 'Справка по разделам' },
+  { command: 'new', description: 'Новый диалог' },
+  { command: 'chats', description: 'Мои диалоги' },
   { command: 'model', description: 'Выбрать модель' },
   { command: 'provider', description: 'Сменить провайдера' },
-  { command: 'new', description: 'Новый диалог' },
-  { command: 'chats', description: 'Мои диалоги: переключиться' },
-  { command: 'switch', description: 'Перейти к диалогу по номеру' },
-  { command: 'rename', description: 'Переименовать диалог' },
-  { command: 'clear', description: 'Очистить текущий диалог' },
-  { command: 'delete', description: 'Удалить текущий диалог' },
-  { command: 'system', description: 'Системный промпт' },
-  { command: 'context', description: 'Что в контексте' },
-  { command: 'key', description: 'API-ключ провайдера' },
-  { command: 'ping', description: 'Проверить связь с провайдером' },
-  { command: 'status', description: 'Текущие настройки' },
-  { command: 'think', description: 'Размышления: off/low/medium/high' },
-  { command: 'thinkbudget', description: 'Токены на размышления по уровням (админ)' },
-  { command: 'vision', description: 'Может ли модель смотреть картинки' },
-  { command: 'web', description: 'Поиск и сайты: on/off' },
-  { command: 'maxout', description: 'Потолок токенов в ответе' },
-  { command: 'maxctx', description: 'Сколько истории уходит в модель' },
-  { command: 'big', description: 'Разрешить большие ответы (админ)' },
-  { command: 'users', description: 'Пользователи с доступом (админ)' },
-  { command: 'pending', description: 'Заявки на доступ (админ)' },
-  { command: 'add', description: 'Выдать доступ по ID (админ)' },
-  { command: 'remove', description: 'Отозвать доступ по ID (админ)' },
-  { command: 'help', description: 'Справка' },
+  { command: 'web', description: 'Интернет: on/off' },
+  { command: 'status', description: 'Подробные настройки' },
+  { command: 'users', description: 'Пользователи (админ)' },
+  { command: 'pending', description: 'Заявки (админ)' },
+  { command: 'add', description: 'Выдать доступ (админ)' },
+  { command: 'remove', description: 'Отозвать доступ (админ)' },
 ] as const
 
 export const ADMIN_ONLY_COMMANDS = new Set(['users', 'pending', 'add', 'remove', 'big'])
@@ -89,8 +77,11 @@ export interface CommandContext {
 export async function handleCommand(ctx: CommandContext, command: string, args: string): Promise<boolean> {
   switch (command) {
     case 'start':
+      await showStart(ctx.env, ctx.chatId)
+      return true
+
     case 'help':
-      await sendMessage(ctx.env, ctx.chatId, await helpText(ctx))
+      await showHelp(ctx.env, ctx.chatId, ctx.userId, args.trim() || undefined)
       return true
 
     case 'new': {
@@ -457,33 +448,6 @@ async function handleDelete(ctx: CommandContext, args: string): Promise<void> {
 
 async function providerOf(ctx: CommandContext): Promise<string> {
   return (await loadUser(ctx.env, ctx.chatId)).provider
-}
-
-async function helpText(ctx: CommandContext): Promise<string> {
-  const { user, dialog } = await getCurrentDialog(ctx.env, ctx.chatId)
-  const providers = getProviders(ctx.env)
-  const def = providers[user.provider]
-  const key = await resolveApiKey(ctx.env, user.provider)
-  const admin = isAdmin(ctx.env, ctx.userId)
-
-  return [
-    '🤖 Приватный бот к LLM.',
-    '',
-    `Провайдер: ${def?.label ?? user.provider}`,
-    `Модель: ${user.models[user.provider] ?? (def?.defaultModel || 'не выбрана')}`,
-    `Ключ: ${key ? '✅ есть' : '❌ нет'}`,
-    `Роль: ${admin ? 'администратор' : 'пользователь'}`,
-    `Диалог: «${dialog.title}»`,
-    '',
-    'Просто напишите сообщение — отвечу с учётом контекста текущего диалога.',
-    '',
-    'Команды:',
-    ...BOT_COMMANDS.filter((c) => admin || !ADMIN_ONLY_COMMANDS.has(c.command)).map(
-      (c) => `/${c.command} — ${c.description}`,
-    ),
-    '',
-    'Ключи хранятся зашифрованными (AES-GCM), история — только рабочий контекст в KV.',
-  ].join('\n')
 }
 
 async function handleStatus(ctx: CommandContext): Promise<void> {

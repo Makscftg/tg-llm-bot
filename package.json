@@ -20,6 +20,7 @@
   },
   "dependencies": {
     "@mozilla/readability": "^0.6.0",
-    "linkedom": "^0.18.15"
+    "linkedom": "^0.18.15",
+    "unpdf": "^2.2.3"
   }
 }
