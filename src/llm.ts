@@ -288,6 +288,12 @@ export function humanizeLlmError(e: unknown): string {
   if (e instanceof Error && e.name === 'AbortError') {
     return '⏱ Модель не ответила за отведённое время. Попробуйте другую модель или короче запрос.'
   }
+  if (e instanceof Error && /too many subrequests/i.test(e.message)) {
+    return [
+      '⚠️ У воркера закончился лимит внешних запросов на один вызов (50 на бесплатном плане).',
+      'Ответ не потерян — попробуйте ещё раз; следующий вызов начнётся с чистым лимитом.',
+    ].join('\n')
+  }
   if (e instanceof Error) return `⚠️ ${e.message.slice(0, 300)}`
   return '⚠️ Неизвестная ошибка.'
 }

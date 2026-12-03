@@ -13,23 +13,41 @@ export class TelegramError extends Error {
 
 export async function tgCall<T = unknown>(env: Env, method: string, payload: Record<string, unknown> = {}): Promise<T> {
   const base = (env.TELEGRAM_API_BASE || 'https://api.telegram.org').replace(/\/+$/, '')
-  const res = await fetch(`${base}/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(payload),
-  })
 
-  let body: { ok?: boolean; result?: T; description?: string } = {}
-  try {
-    body = (await res.json()) as typeof body
-  } catch {
-    /* ignore */
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const res = await fetch(`${base}/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+
+    let body: {
+      ok?: boolean
+      result?: T
+      description?: string
+      parameters?: { retry_after?: number }
+    } = {}
+    try {
+      body = (await res.json()) as typeof body
+    } catch {
+      /* ignore */
+    }
+
+    // Telegram flood control: ждём столько, сколько просят, и пробуем снова.
+    // Это дешевле, чем потерять финальный ответ из-за одной 429.
+    if (res.status === 429 && attempt < 2) {
+      const retry = Number(body.parameters?.retry_after ?? 1)
+      await new Promise((resolve) => setTimeout(resolve, Math.min(5_000, Math.max(500, retry * 1_000))))
+      continue
+    }
+
+    if (!res.ok || !body.ok) {
+      throw new TelegramError(method, res.status, body.description ?? 'unknown error')
+    }
+    return body.result as T
   }
 
-  if (!res.ok || !body.ok) {
-    throw new TelegramError(method, res.status, body.description ?? 'unknown error')
-  }
-  return body.result as T
+  throw new TelegramError(method, 429, 'too many requests')
 }
 
 /** Телеграм режет сообщения длиннее 4096 символов — режем по абзацам/строкам. */
@@ -84,7 +102,7 @@ export async function sendMessage(
   env: Env,
   chatId: number,
   markdown: string,
-  opts: { replyTo?: number; keyboard?: unknown } = {},
+  opts: { replyTo?: number; keyboard?: unknown; strict?: boolean } = {},
 ): Promise<number | null> {
   let lastId: number | null = null
   // конвертируем по кускам, чтобы разрезать markdown, а не HTML-теги
@@ -122,7 +140,7 @@ export async function sendMessage(
         lastId = res?.message_id ?? lastId
       } catch (e) {
         console.error('sendMessage fallback failed', e)
-        return lastId
+        return opts.strict ? null : lastId
       }
     }
   }

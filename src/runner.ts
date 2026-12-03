@@ -1,7 +1,7 @@
 import type { ApiMessage, ChatMsg, ChatResult, ContentPart, Env, ThinkLevel, ToolCall } from './types'
 import { loadDialog, loadImage, resolveApiKey, saveDialog, titleFrom } from './store'
 import { getProviders } from './providers'
-import { streamChat, completeChat, humanizeLlmError } from './llm'
+import { streamChat, completeChat, humanizeLlmError, LlmError } from './llm'
 import {
   deleteMessage,
   editMessage,
@@ -19,16 +19,28 @@ import { limiterInterval } from './limiter'
 
 /**
  * Один сегмент — один запрос к модели. Сегменты нужны по двум причинам:
- *  - бесплатный план даёт 50 подзапросов на вызов, поэтому нельзя бесконечно
- *    править сообщение в одном вызове;
+ *  - бесплатный план даёт 50 внешних подзапросов на вызов, поэтому нельзя
+ *    бесконечно править сообщение в одном вызове;
  *  - DO-alarm ограничен 15 минутами, а ответ на 200К токенов идёт ~25 минут.
  * После каждого сегмента ставим новый alarm и продолжаем с того же места.
  */
 const SEGMENT_TOKENS = 8_192
-const PREVIEW_EVERY_MS = 3_000
-const MAX_PREVIEW_EDITS = 18
+const PREVIEW_EVERY_MS = 4_000
+/** Не больше стольких правок одного сообщения за раунд */
+const MAX_PREVIEW_EDITS = 6
+const REASONING_EVERY_MS = 5_000
+const MAX_REASONING_EDITS = 4
+/**
+ * Бесплатный план: 50 ВНЕШНИХ подзапросов на invocation. Каждый send/edit
+ * в Telegram — отдельный подзапрос, поэтому «печатает…» и превью делят
+ * общий бюджет. Иначе длинный ответ с размышлениями и поиском съедает
+ * лимит ещё до финальной доставки, и пользователь не получает ответ.
+ */
+const MAX_UI_CALLS_PER_ALARM = 18
 const MAX_TOOL_ROUNDS = 5
 const MAX_TOOL_CALLS_PER_TURN = 6
+/** Сколько раз пробуем доставить уже готовый ответ (каждый раз — новый alarm) */
+const MAX_DELIVERY_ATTEMPTS = 5
 
 function mergeUsage(
   a: ChatResult['usage'],
@@ -49,15 +61,6 @@ function mergeUsage(
 const MAX_IMAGE_MESSAGES = 2
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
-/** 1 секунда / 2–4 секунды / 5 секунд */
-function secondsWord(n: number): string {
-  const a = n % 10
-  const b = n % 100
-  if (a === 1 && b !== 11) return 'секунду'
-  if (a >= 2 && a <= 4 && (b < 12 || b > 14)) return 'секунды'
-  return 'секунд'
-}
-
 class CancelledSignal extends Error {
   constructor() {
     super('cancelled')
@@ -67,7 +70,14 @@ class CancelledSignal extends Error {
 const CONTINUE_PROMPT =
   'Продолжи ответ ровно с того места, где он оборвался. Не повторяй уже написанное, не начинай заново, не добавляй вступлений. Просто продолжи текст.'
 
-export type JobStatus = 'queued' | 'awaiting' | 'running' | 'done' | 'cancelled' | 'failed'
+export type JobStatus =
+  | 'queued'
+  | 'awaiting'
+  | 'running'
+  | 'delivering'
+  | 'done'
+  | 'cancelled'
+  | 'failed'
 
 export interface Job {
   id: string
@@ -104,6 +114,16 @@ export interface Job {
   needsConfirm?: boolean
   finishReason?: string
   error?: string
+  /** Сколько внешних UI-вызовов Telegram сделано в текущем alarm */
+  uiCalls: number
+  /** Попытки доставки готового ответа (каждая — отдельный alarm) */
+  deliveryAttempts?: number
+  /** Ответ уже доставлен — повторно не отправляем */
+  deliveryDone?: boolean
+  /** Повторы сегмента после исчерпания подзапросов */
+  retries?: number
+  /** Попытки отправить сообщение об ошибке */
+  failureAttempts?: number
 }
 
 export interface EnqueueInput {
@@ -216,6 +236,7 @@ export class ChatRunner {
       cachedTokens: 0,
       segments: 0,
       needsConfirm: input.needsConfirm,
+      uiCalls: 0,
     }
 
     // Транзакция: иначе новый апдейт теряется на фоне работающего alarm.
@@ -300,8 +321,41 @@ export class ChatRunner {
     const job = jobs[0]!
     if (job.status === 'awaiting') return
 
-    if (job.status === 'done' || job.status === 'failed') {
+    if (job.status === 'done') {
       await this.dropJob(job)
+      return
+    }
+
+    if (job.status === 'failed') {
+      await this.deliverFailure(job)
+      return
+    }
+
+    // Ответ уже сгенерирован, но доставка не удалась (например, кончились
+    // внешние подзапросы). Повторяем доставку в новом alarm с чистым лимитом.
+    if (job.status === 'delivering') {
+      if (job.deliveryDone) {
+        // Ответ уже ушёл; остались только побочные сообщения, которые
+        // можно безопасно пропустить.
+        await this.dropJob(job)
+        return
+      }
+      try {
+        await this.attemptDelivery(job)
+      } catch (e) {
+        console.error('delivery failed', e)
+        job.deliveryAttempts = (job.deliveryAttempts ?? 0) + 1
+        if (job.deliveryAttempts < MAX_DELIVERY_ATTEMPTS) {
+          await this.upsertJob(job)
+          await this.state.storage.setAlarm(Date.now() + 2_000)
+        } else {
+          job.status = 'failed'
+          job.error = '⚠️ Не удалось доставить ответ в Telegram. Попробуйте отправить запрос ещё раз.'
+          job.failureAttempts = 0
+          await this.upsertJob(job)
+          await this.state.storage.setAlarm(Date.now() + 2_000)
+        }
+      }
       return
     }
 
@@ -310,12 +364,15 @@ export class ChatRunner {
       return
     }
 
+    // Новый alarm — новый лимит внешних подзапросов.
+    job.uiCalls = 0
     job.status = 'running'
     await this.upsertJob(job)
 
-    // «Печатает…» живёт ~5 с и сбрасывается любой отправкой бота, поэтому
-    // обновляем его в фоне всё время генерации, а не только в onDelta.
-    const stopTyping = this.startTyping(job.chatId)
+    // «Печатает…» живёт ~5 с и сбрасывается любой отправкой бота. При
+    // включённых размышлениях счётчик и так показывает активность, поэтому
+    // шлём его только когда превью ещё нет, и не больше трёх раз.
+    const stopTyping = job.think === 'off' ? this.startTyping(job.chatId) : () => {}
 
     try {
       const res = await this.runSegment(job)
@@ -337,21 +394,51 @@ export class ChatRunner {
         return
       }
       console.error('runner segment failed', e)
+
+      const tooMany = e instanceof Error && /too many subrequests/i.test(e.message)
+      if (tooMany && (job.retries ?? 0) < 2) {
+        job.retries = (job.retries ?? 0) + 1
+        // Текст уже есть — не теряем его и доставляем в новом alarm.
+        // Текста нет — повторяем сегмент, у нового invocation свежий лимит.
+        job.status = job.textSoFar.trim() ? 'delivering' : 'queued'
+        job.deliveryAttempts = 0
+        await this.upsertJob(job)
+        await this.state.storage.setAlarm(Date.now() + 1_000)
+        return
+      }
+
+      // Ошибку отправляем в новом alarm: текущий мог исчерпать подзапросы,
+      // и тогда sendMessage молча падал — пользователь не видел вообще ничего.
       job.status = 'failed'
       job.error = humanizeLlmError(e)
-      await sendMessage(this.env, job.chatId, job.error)
-      await this.dropJob(job)
+      job.failureAttempts = 0
+      await this.upsertJob(job)
+      await this.state.storage.setAlarm(Date.now() + 1_000)
     } finally {
       stopTyping()
     }
   }
 
+  /** Отправка ошибки в отдельном alarm, чтобы у неё был бюджет подзапросов. */
+  private async deliverFailure(job: Job): Promise<void> {
+    job.failureAttempts = (job.failureAttempts ?? 0) + 1
+    const id = await sendMessage(this.env, job.chatId, job.error || '⚠️ Не удалось получить ответ.')
+    if (!id && job.failureAttempts < 3) {
+      await this.upsertJob(job)
+      await this.state.storage.setAlarm(Date.now() + 2_000)
+      return
+    }
+    await this.dropJob(job)
+  }
+
   private startTyping(chatId: number): () => void {
     let active = true
+    let sent = 0
     const loop = async () => {
-      while (active) {
+      while (active && sent < 3) {
         await sendTyping(this.env, chatId)
-        for (let i = 0; i < 16 && active; i++) await sleep(250)
+        sent++
+        for (let i = 0; i < 40 && active; i++) await sleep(250)
       }
     }
     void loop().catch(() => {})
@@ -436,7 +523,7 @@ export class ChatRunner {
 
     let result: ChatResult
     try {
-      result = await streamChat({
+      result = await this.streamWithRetry({
         baseUrl: def.baseUrl,
         apiKey,
         model: job.model,
@@ -501,7 +588,7 @@ export class ChatRunner {
 
       let res: ChatResult
       try {
-        res = await streamChat({
+        res = await this.streamWithRetry({
           baseUrl,
           apiKey,
           model: job.model,
@@ -554,11 +641,14 @@ export class ChatRunner {
       // промежуточный текст отбрасываем: это преамбула «сейчас поищу»
       job.textSoFar = base
       const status = this.toolStatus(res.toolCalls)
-      if (job.previewId) {
-        await editMessage(this.env, job.chatId, job.previewId, status, { plain: true })
-      } else {
-        // без превью пользователь не должен сидеть в тишине
-        job.previewId = (await sendPlain(this.env, job.chatId, status)) ?? undefined
+      if (this.canUi(job)) {
+        this.spendUi(job)
+        if (job.previewId) {
+          await editMessage(this.env, job.chatId, job.previewId, status, { plain: true })
+        } else {
+          // без превью пользователь не должен сидеть в тишине
+          job.previewId = (await sendPlain(this.env, job.chatId, status)) ?? undefined
+        }
       }
 
       messages.push({ role: 'assistant', content: res.text || null, tool_calls: res.toolCalls })
@@ -595,12 +685,76 @@ export class ChatRunner {
     }
   }
 
+  /**
+   * Стрим с аварийным повтором для 5xx провайдера.
+   *
+   * packet.ai иногда отвечает 502 после ~2 минут генерации — особенно когда
+   * включены tools и большой бюджет размышлений. Повторяем без tools и с
+   * выключенными размышлениями: модель уже получила результаты инструментов
+   * в messages и может ответить по ним быстро. Если и это не вышло — последняя
+   * попытка без стрима, чтобы не терять весь ход.
+   */
+  private async streamWithRetry(opts: Parameters<typeof streamChat>[0]): Promise<ChatResult> {
+    try {
+      return await streamChat(opts)
+    } catch (e) {
+      if (!(e instanceof LlmError) || e.status < 500) throw e
+
+      console.error('llm stream failed, retry without tools/thinking', e.status, e.message)
+      const retry: Parameters<typeof streamChat>[0] = {
+        ...opts,
+        tools: undefined,
+        extraBody: this.quietExtraBody(opts.extraBody),
+      }
+
+      try {
+        return await streamChat(retry)
+      } catch (e2) {
+        if (!(e2 instanceof LlmError) || e2.status < 500) throw e2
+        return await completeChat({
+          baseUrl: retry.baseUrl,
+          apiKey: retry.apiKey,
+          model: retry.model,
+          messages: retry.messages,
+          maxTokens: retry.maxTokens,
+          temperature: retry.temperature,
+          signal: retry.signal,
+          extraBody: retry.extraBody,
+        })
+      }
+    }
+  }
+
+  /** Убирает размышления из тела запроса для аварийного повтора. */
+  private quietExtraBody(extra?: Record<string, unknown>): Record<string, unknown> | undefined {
+    if (!extra) return undefined
+    const body = { ...extra }
+    const kwargs = body.chat_template_kwargs
+    if (kwargs && typeof kwargs === 'object') {
+      body.chat_template_kwargs = { ...(kwargs as Record<string, unknown>), enable_thinking: false }
+    }
+    delete body.reasoning_effort
+    return body
+  }
+
+  private canUi(job: Job): boolean {
+    return job.uiCalls < MAX_UI_CALLS_PER_ALARM
+  }
+
+  private spendUi(job: Job): void {
+    job.uiCalls++
+  }
+
   /** Колбэки стрима: превью текста и счётчик размышлений. */
   private streamHandlers(job: Job, base: string, reasoningSoFar = job.reasoning.length) {
     let edits = 0
     let lastEdit = 0
     let reasoningEdits = 0
     let lastReasoningEdit = 0
+    // Если Telegram один раз не принял сообщение, не долбим его на каждом
+    // куске SSE: иначе один сбой превращается в сотни бесполезных запросов.
+    let previewUnavailable = false
+    let reasoningUnavailable = false
 
     return {
       onDelta: async (segText: string) => {
@@ -611,12 +765,20 @@ export class ChatRunner {
         const now = Date.now()
 
         if (!job.previewId) {
-          job.previewId = (await sendPlain(this.env, job.chatId, this.previewText(full))) ?? undefined
-          lastEdit = now
+          if (previewUnavailable || !this.canUi(job)) return
+          this.spendUi(job)
+          const id = await sendPlain(this.env, job.chatId, this.previewText(full))
+          if (id) {
+            job.previewId = id
+            lastEdit = now
+          } else {
+            previewUnavailable = true
+          }
           return
         }
-        if (edits >= MAX_PREVIEW_EDITS || now - lastEdit < PREVIEW_EVERY_MS) return
+        if (edits >= MAX_PREVIEW_EDITS || now - lastEdit < PREVIEW_EVERY_MS || !this.canUi(job)) return
 
+        this.spendUi(job)
         lastEdit = now
         edits++
         await editMessage(this.env, job.chatId, job.previewId, this.previewText(full), { plain: true })
@@ -630,12 +792,22 @@ export class ChatRunner {
         const text = `🧠 Размышления нейросети… ${total} символов`
 
         if (!job.reasoningId) {
-          job.reasoningId = (await sendPlain(this.env, job.chatId, text)) ?? undefined
-          lastReasoningEdit = now
+          if (reasoningUnavailable || !this.canUi(job)) return
+          this.spendUi(job)
+          const id = await sendPlain(this.env, job.chatId, text)
+          if (id) {
+            job.reasoningId = id
+            lastReasoningEdit = now
+          } else {
+            reasoningUnavailable = true
+          }
           return
         }
-        if (reasoningEdits >= MAX_PREVIEW_EDITS || now - lastReasoningEdit < PREVIEW_EVERY_MS) return
+        if (reasoningEdits >= MAX_REASONING_EDITS || now - lastReasoningEdit < REASONING_EVERY_MS || !this.canUi(job)) {
+          return
+        }
 
+        this.spendUi(job)
         lastReasoningEdit = now
         reasoningEdits++
         await editMessage(this.env, job.chatId, job.reasoningId, text, { plain: true })
@@ -740,69 +912,132 @@ export class ChatRunner {
     const answer = job.textSoFar.trim()
 
     if (!answer) {
-      await sendMessage(
-        this.env,
-        job.chatId,
+      job.status = 'failed'
+      job.error =
         job.finishReason === 'length'
           ? '⚠️ Модель истратила лимит на размышления и не успела ответить. Уменьшите уровень: /think low'
-          : 'Модель вернула пустой ответ. Попробуйте ещё раз или смените модель: /model',
-      )
-      await this.dropJob(job)
+          : 'Модель вернула пустой ответ. Попробуйте ещё раз или смените модель: /model'
+      job.failureAttempts = 0
+      await this.upsertJob(job)
+      await this.state.storage.setAlarm(Date.now() + 1_000)
       return
     }
 
-    await this.deliverAnswer(job, answer)
+    job.status = 'delivering'
+    job.deliveryAttempts = 0
+    job.deliveryDone = false
+    await this.upsertJob(job)
+    await this.attemptDelivery(job)
+  }
 
-    const dialog = await loadDialog(this.env, job.chatId, job.dialogId)
-    if (dialog) {
-      const now = Date.now()
-      const first = dialog.messages.length === 0
-      dialog.messages.push({
-        role: 'user',
-        content: job.text,
-        ts: now,
-        ...(job.images?.length ? { images: job.images } : {}),
-      })
-      dialog.messages.push({ role: 'assistant', content: answer, ts: now })
-      dialog.messages = this.trimByTokens(dialog.messages, job.maxCtx)
-      const recent = dialog.recentUpdateIds ?? []
-      dialog.recentUpdateIds = [...recent.filter((id) => id !== job.updateId), job.updateId].slice(-20)
-      dialog.usage.prompt += job.promptTokens
-      dialog.usage.completion += job.outTokens
-      dialog.usage.requests += 1
-      dialog.lastUsage = {
-        prompt: job.promptTokens,
-        completion: job.outTokens,
-        at: now,
-        cached: job.cachedTokens,
-      }
-      if (first && (dialog.title === 'Мой диалог' || dialog.title === 'Новый диалог')) {
-        dialog.title = titleFrom(job.text)
-      }
-      await saveDialog(this.env, job.chatId, dialog)
+  /**
+   * Доставка уже готового ответа. Запускается отдельным alarm: если прошлый
+   * invocation исчерпал 50 внешних подзапросов, у этого снова полный лимит.
+   */
+  private async attemptDelivery(job: Job): Promise<void> {
+    const answer = job.textSoFar.trim()
+    if (!answer) {
+      job.status = 'failed'
+      job.error = 'Модель вернула пустой ответ. Попробуйте ещё раз или смените модель: /model'
+      job.failureAttempts = 0
+      await this.upsertJob(job)
+      await this.state.storage.setAlarm(Date.now() + 1_000)
+      return
     }
 
+    job.deliveryAttempts = (job.deliveryAttempts ?? 0) + 1
+    let delivered = false
+    try {
+      delivered = await this.deliverAnswer(job, answer)
+    } catch (e) {
+      console.error('deliverAnswer failed', e)
+    }
+
+    if (!delivered) {
+      if (job.deliveryAttempts < MAX_DELIVERY_ATTEMPTS) {
+        await this.upsertJob(job)
+        await this.state.storage.setAlarm(Date.now() + 2_000)
+        return
+      }
+
+      // Совсем не вышло: ответ сохраняем в контекст, чтобы его можно было
+      // попросить повторить, и сообщаем об этом в следующем alarm.
+      try {
+        await this.saveTurn(job, answer)
+      } catch (e) {
+        console.error('saveTurn failed after delivery failure', e)
+      }
+      job.status = 'failed'
+      job.error = [
+        '⚠️ Ответ сгенерирован, но Telegram не принял его после нескольких попыток.',
+        'Он сохранён в контексте диалога — напишите «повтори ответ», и я отправлю его снова.',
+      ].join('\n')
+      job.failureAttempts = 0
+      await this.upsertJob(job)
+      await this.state.storage.setAlarm(Date.now() + 2_000)
+      return
+    }
+
+    // Фиксируем доставку ДО побочных сообщений: ретрай не должен
+    // продублировать ответ, даже если упадёт отправка файла размышлений.
+    job.deliveryDone = true
+    await this.upsertJob(job)
+    try {
+      await this.saveTurn(job, answer)
+    } catch (e) {
+      // Ответ уже доставлен; сбой записи контекста не должен превращаться
+      // в «ошибку доставки» и повторную отправку.
+      console.error('saveTurn failed', e)
+    }
     await this.deliverReasoning(job)
     await this.sendDoneNotice(job.chatId)
     await this.dropJob(job)
   }
 
+  /** Сохраняет пару «вопрос — ответ» в диалог и обновляет расход токенов. */
+  private async saveTurn(job: Job, answer: string): Promise<void> {
+    const dialog = await loadDialog(this.env, job.chatId, job.dialogId)
+    if (!dialog) {
+      console.error('saveTurn: dialog not found', job.chatId, job.dialogId)
+      return
+    }
+
+    const now = Date.now()
+    const first = dialog.messages.length === 0
+    dialog.messages.push({
+      role: 'user',
+      content: job.text,
+      ts: now,
+      ...(job.images?.length ? { images: job.images } : {}),
+    })
+    dialog.messages.push({ role: 'assistant', content: answer, ts: now })
+    dialog.messages = this.trimByTokens(dialog.messages, job.maxCtx)
+    const recent = dialog.recentUpdateIds ?? []
+    dialog.recentUpdateIds = [...recent.filter((id) => id !== job.updateId), job.updateId].slice(-20)
+    dialog.usage.prompt += job.promptTokens
+    dialog.usage.completion += job.outTokens
+    dialog.usage.requests += 1
+    dialog.lastUsage = {
+      prompt: job.promptTokens,
+      completion: job.outTokens,
+      at: now,
+      cached: job.cachedTokens,
+    }
+    if (first && (dialog.title === 'Мой диалог' || dialog.title === 'Новый диалог')) {
+      dialog.title = titleFrom(job.text)
+    }
+    await saveDialog(this.env, job.chatId, dialog)
+  }
+
   /**
-   * «Модель закончила отвечать» с обратным отсчётом и автоудалением.
-   * Правки раз в секунду — в пределах лимитов Telegram.
+   * «Модель закончила отвечать» с автоудалением.
+   * Один send + один delete вместо четырёх правок: на бесплатном плане
+   * каждый вызов Telegram — это внешний подзапрос.
    */
   private async sendDoneNotice(chatId: number): Promise<void> {
-    const build = (n: number) =>
-      `✅ Модель закончила отвечать\n\n🗑 Это сообщение будет удалено через ${n} ${secondsWord(n)}`
-
-    const id = await sendPlain(this.env, chatId, build(4))
+    const id = await sendPlain(this.env, chatId, '✅ Модель закончила отвечать')
     if (!id) return
-
-    for (let n = 3; n >= 1; n--) {
-      await sleep(1000)
-      await editMessage(this.env, chatId, id, build(n), { plain: true })
-    }
-    await sleep(1000)
+    await sleep(4_000)
     await deleteMessage(this.env, chatId, id)
   }
 
@@ -824,29 +1059,25 @@ export class ChatRunner {
     await this.dropJob(job)
   }
 
-  private async deliverAnswer(job: Job, answer: string): Promise<void> {
+  /** Возвращает true, если ответ реально ушёл в Telegram. */
+  private async deliverAnswer(job: Job, answer: string): Promise<boolean> {
     const plan = planDelivery(answer)
 
     if (plan.mode === 'single') {
-      if (job.previewId) {
-        const ok = await editMessage(this.env, job.chatId, job.previewId, answer, { html: true })
-        if (!ok) await editMessage(this.env, job.chatId, job.previewId, answer, { plain: true })
-      } else {
-        await sendMessage(this.env, job.chatId, answer)
-      }
-      return
+      return this.deliverText(job, answer)
     }
 
     if (plan.mode === 'batch') {
       const parts = plan.parts
-      if (job.previewId) {
-        const ok = await editMessage(this.env, job.chatId, job.previewId, parts[0]!, { html: true })
-        if (!ok) await editMessage(this.env, job.chatId, job.previewId, parts[0]!, { plain: true })
-      } else {
-        await sendMessage(this.env, job.chatId, parts[0]!)
+      // Первую часть правит превью; если правка не удалась — отправляем
+      // её НОВЫМ сообщением. Раньше при сбое правки терялась именно она.
+      const firstOk = await this.deliverText(job, parts[0]!)
+      let restOk = true
+      for (const part of parts.slice(1)) {
+        const id = await sendMessage(this.env, job.chatId, part, { strict: true })
+        if (!id) restOk = false
       }
-      for (const part of parts.slice(1)) await sendMessage(this.env, job.chatId, part)
-      return
+      return firstOk && restOk
     }
 
     // file: большой ответ приходит документом, в чате остаётся сводка
@@ -860,20 +1091,24 @@ export class ChatRunner {
       answer.slice(0, 900),
     ].join('\n')
 
-    if (job.previewId) {
-      const ok = await editMessage(this.env, job.chatId, job.previewId, note, { html: true })
-      if (!ok) await editMessage(this.env, job.chatId, job.previewId, note, { plain: true })
-    } else {
-      await sendMessage(this.env, job.chatId, note)
-    }
-
-    await sendDocument(
+    const noteOk = await this.deliverText(job, note)
+    const docId = await sendDocument(
       this.env,
       job.chatId,
       `answer-${timestamp()}.md`,
       fileSafe(answer),
       { caption: `Полный ответ · ${job.model}` },
     )
+    return noteOk && docId !== null
+  }
+
+  /** Правка превью, а при её сбое — отправка нового сообщения. */
+  private async deliverText(job: Job, text: string): Promise<boolean> {
+    if (job.previewId) {
+      if (await editMessage(this.env, job.chatId, job.previewId, text, { html: true })) return true
+      if (await editMessage(this.env, job.chatId, job.previewId, text, { plain: true })) return true
+    }
+    return (await sendMessage(this.env, job.chatId, text, { strict: true })) !== null
   }
 
   private async deliverReasoning(job: Job): Promise<void> {

@@ -53,6 +53,7 @@ export const BOT_COMMANDS = [
   { command: 'help', description: 'Справка по разделам' },
   { command: 'new', description: 'Новый диалог' },
   { command: 'chats', description: 'Мои диалоги' },
+  { command: 'last', description: 'Повторить последний ответ' },
   { command: 'model', description: 'Выбрать модель' },
   { command: 'provider', description: 'Сменить провайдера' },
   { command: 'web', description: 'Интернет: on/off' },
@@ -98,6 +99,17 @@ export async function handleCommand(ctx: CommandContext, command: string, args: 
     case 'chats':
       await showChats(ctx.env, ctx.chatId)
       return true
+
+    case 'last': {
+      const { dialog } = await getCurrentDialog(ctx.env, ctx.chatId)
+      const last = [...dialog.messages].reverse().find((m) => m.role === 'assistant')
+      if (!last) {
+        await sendMessage(ctx.env, ctx.chatId, 'В текущем диалоге ещё нет ответов модели.')
+        return true
+      }
+      await sendMessage(ctx.env, ctx.chatId, last.content)
+      return true
+    }
 
     case 'delete':
       await handleDelete(ctx, args)
