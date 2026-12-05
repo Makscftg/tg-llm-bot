@@ -54,7 +54,7 @@ const SECTIONS: SectionDef[] = [
     lines: [
       'В форум-группе каждая тема — отдельный диалог.',
       '`/new <название>` — создать тему (в General)',
-      'В теме работают `/model`, `/think`, `/web`, `/system`, `/clear`, `/rename`, `/status`.',
+      'В теме работают `/model`, `/think`, `/web`, `/system`, `/clear`, `/rename`, `/status`, `/stop`.',
       'В General — управление: `/new`, `/chats`, `/help`.',
       '',
       'Боту нужны права администратора с «Manage topics»,',

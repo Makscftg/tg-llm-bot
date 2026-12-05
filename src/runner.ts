@@ -183,6 +183,19 @@ export class ChatRunner {
       return Response.json({ ok: true })
     }
 
+    if (url.pathname === '/cancel-all') {
+      const jobs = (await this.state.storage.get<Job[]>(KEY_JOBS)) ?? []
+      let cancelled = 0
+      for (const job of jobs) {
+        if (job.status === 'done' || job.status === 'cancelled') continue
+        this.cancelled.add(job.id)
+        await this.state.storage.put(`cancel:${job.id}`, true)
+        cancelled++
+      }
+      if (cancelled > 0) await this.state.storage.setAlarm(Date.now())
+      return Response.json({ ok: true, cancelled })
+    }
+
     if (url.pathname === '/confirm') {
       const { jobId, always } = (await req.json()) as { jobId: string; always?: boolean }
       const jobs = (await this.state.storage.get<Job[]>(KEY_JOBS)) ?? []

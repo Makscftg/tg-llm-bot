@@ -1,5 +1,5 @@
 import type { Env, TgMessage } from './types'
-import { targetOf, type SendTarget } from './target'
+import { runnerKey, targetOf, type SendTarget } from './target'
 import { deleteMessage, editMessage, sendMessage, tgCall } from './tg'
 import { getProviders, isFreeModel } from './providers'
 import { fetchModels, humanizeLlmError } from './llm'
@@ -60,6 +60,7 @@ export const BOT_COMMANDS = [
   { command: 'provider', description: 'Сменить провайдера' },
   { command: 'web', description: 'Интернет: on/off' },
   { command: 'status', description: 'Подробные настройки' },
+  { command: 'stop', description: 'Остановить генерацию' },
   { command: 'users', description: 'Пользователи (админ)' },
   { command: 'pending', description: 'Заявки (админ)' },
   { command: 'add', description: 'Выдать доступ (админ)' },
@@ -261,6 +262,23 @@ export async function handleCommand(ctx: CommandContext, command: string, args: 
     case 'status':
       await handleStatus(ctx)
       return true
+
+    case 'stop':
+    case 'cancel': {
+      if (ctx.isGroup && !ctx.threadId) {
+        await sendMessage(ctx.env, ctx.target, 'В General нечего останавливать. Откройте тему.')
+        return true
+      }
+      const stub = ctx.env.RUNNER.get(ctx.env.RUNNER.idFromName(runnerKey(ctx.chatId, ctx.threadId)))
+      const res = await stub.fetch('https://runner/cancel-all', { method: 'POST' })
+      const body = (await res.json()) as { cancelled?: number }
+      await sendMessage(
+        ctx.env,
+        ctx.target,
+        body.cancelled ? '⏹ Останавливаю генерацию…' : 'Нечего останавливать.',
+      )
+      return true
+    }
 
     case 'think':
       await handleThink(ctx, args)

@@ -281,7 +281,14 @@ async function main() {
   assert(Number(statusSend.payload.message_thread_id) === threadId, '/status: нет message_thread_id')
   console.log('✓ /status в теме отвечает в тему')
 
-  // 3. /chats в General — без темы
+  // 3. /stop в теме — тоже ответ в тему
+  const tStop = Date.now()
+  await sendUpdate(message(GROUP, '/stop', { message_thread_id: threadId, is_topic_message: true }))
+  const stopSend = await waitFor('stop в теме', (c) => c.method === 'sendMessage' && c.at >= tStop)
+  assert(Number(stopSend.payload.message_thread_id) === threadId, '/stop: нет message_thread_id')
+  console.log('✓ /stop в теме отвечает в тему')
+
+  // 4. /chats в General — без темы
   const t2 = Date.now()
   await sendUpdate(message(GROUP, '/chats'))
   const chatsSend = await waitFor('chats в General', (c) => c.method === 'sendMessage' && c.at >= t2)

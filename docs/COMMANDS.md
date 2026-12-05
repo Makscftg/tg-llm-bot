@@ -9,7 +9,7 @@
 |---|---|
 | Личный чат | диалоги, переключение, все настройки |
 | General форум-группы | управление: `/new`, `/chats`, `/help`, `/status` |
-| Тема форум-группы | диалог: текст, медиа, `/model`, `/provider`, `/think`, `/web`, `/system`, `/clear`, `/rename`, `/context`, `/last`, `/status` |
+| Тема форум-группы | диалог: текст, медиа, `/model`, `/provider`, `/think`, `/web`, `/system`, `/clear`, `/rename`, `/context`, `/last`, `/status`, `/stop` |
 
 В General обычный текст и медиа не создают диалог: бот подсказывает `/new`.
 
