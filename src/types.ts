@@ -50,6 +50,8 @@ export interface TgChat {
   id: number
   type: 'private' | 'group' | 'supergroup' | 'channel'
   title?: string
+  /** Форум-супергруппа с включёнными темами */
+  is_forum?: boolean
 }
 
 export interface TgPhotoSize {
@@ -83,10 +85,19 @@ export interface TgMessage {
   date: number
   text?: string
   caption?: string
+  /** id темы форум-супергруппы; у General обычно отсутствует */
+  message_thread_id?: number
+  is_topic_message?: boolean
   photo?: TgPhotoSize[]
   document?: TgDocument
   voice?: TgVoice
   audio?: TgVoice & { title?: string; performer?: string }
+  /** Сервисные сообщения форума — обрабатывать не нужно */
+  forum_topic_created?: { name: string }
+  forum_topic_closed?: Record<string, never>
+  forum_topic_edited?: { name?: string }
+  forum_topic_reopened?: Record<string, never>
+  pinned_message?: TgMessage
 }
 
 export interface TgCallbackQuery {
@@ -161,6 +172,8 @@ export interface UserState {
 export interface DialogMeta {
   id: string
   title: string
+  /** id темы форум-группы; 0 — личный чат или General */
+  threadId: number
   createdAt: number
 }
 
@@ -168,6 +181,8 @@ export interface DialogMeta {
 export interface Dialog {
   id: string
   title: string
+  /** id темы форум-группы; 0 — личка */
+  threadId?: number
   system: string | null
   /** Рабочий контекст (последние сообщения), не архив переписки */
   messages: ChatMsg[]

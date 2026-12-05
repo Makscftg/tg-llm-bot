@@ -9,7 +9,8 @@
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
     "tail": "wrangler tail",
-    "kv:create": "wrangler kv namespace create STATE"
+    "kv:create": "wrangler kv namespace create STATE",
+    "test:forum": "node scripts/test-forum.mjs"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261127.1",

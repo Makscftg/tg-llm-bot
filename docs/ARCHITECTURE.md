@@ -22,7 +22,8 @@ Durable Object и сразу отвечает 200. Генерация живёт
 
 ## Раннер (Durable Object `ChatRunner`)
 
-- один экземпляр на чат (`idFromName(chatId)`) — сообщения не обгоняют друг друга;
+- один экземпляр на чат или тему (`idFromName(chatId)` / `idFromName(chatId:threadId)`) —
+  сообщения не обгоняют друг друга, а разные темы могут генерировать параллельно;
 - очередь задач хранится в DO-хранилище и переживает перезапуск;
 - дедупликация по окну последних 50 `update_id` — атомарно, внутри транзакции;
 - длинный ответ режется на **сегменты по 8 192 токена** (≈55 с), между сегментами
@@ -52,6 +53,7 @@ Queues — платная функция Workers. DO + alarm закрывают 
 |---|---|
 | `users` | `chat_id` PK, провайдер, `models_json`, `current_dialog`, `thinking`, `max_out`, `max_ctx`, `big`, `web`, `think_budgets_json`, `created_at`, `updated_at` |
 | `dialogs` | `id` PK, `chat_id`, название, системный промпт, `archived`, `recent_updates_json`, `created_at`, `updated_at` |
+| `dialog_threads` | `(chat_id, thread_id)` PK → `dialog_id`; один топик = один диалог, личные диалоги сюда не попадают |
 | `messages` | `id` AUTOINCREMENT, `dialog_id`, `role`, `content`, `images_json`, `ts`; индекс `(dialog_id, ts, id)` |
 | `usage` | `dialog_id` PK, `prompt`, `completion`, `requests`, `cached`, `last_*`, `last_at` |
 | `access` | `user_id` PK, статус заявки, время, имя/username, chat_id |
@@ -62,6 +64,20 @@ Queues — платная функция Workers. DO + alarm закрывают 
 Сообщения больше не лежат блобом внутри диалога: `saveDialog` пишет только новые
 строки, обновляет изменённые и удаляет обрезанный хвост. В горячем цикле
 стриминга D1 не участвует — только финальный `saveTurn`.
+
+### Форум-темы
+
+`thread_id = 0` — личный чат или General. У форум-темы `thread_id` равен
+`message_thread_id` из Telegram, а связь хранится в `dialog_threads`:
+`(chat_id, thread_id) → dialog_id`. Существующие личные диалоги не меняются.
+
+- `sendMessage`, `sendDocument` и `sendChatAction` получают `message_thread_id`;
+  `editMessageText` и `deleteMessage` работают по `message_id` и тему не требуют.
+- Раннер хранит `threadId` в `Job` и прокидывает его в каждую отправку:
+  превью, финал, «печатает», файл размышлений, «закончил отвечать».
+- Ключ Durable Object: `chatId` для лички и `chatId:threadId` для темы.
+- General — управляющая комната: обычный текст и медиа там отклоняются с
+  подсказкой `/new`, чтобы ответы не смешивались.
 
 ### KV
 

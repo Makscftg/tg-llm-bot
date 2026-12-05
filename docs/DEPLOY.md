@@ -133,6 +133,23 @@ https://tg-llm-bot.<ваш-поддомен>.workers.dev/setup?secret=<WEBHOOK_S
 
 Затем напишите боту `/start` и `/whoami`.
 
+## 6.1. Форум-группа с темами
+
+1. @BotFather → `/setprivacy` → **Disable**. Без этого бот не видит обычные
+   сообщения в группе. После смены privacy обязательно вызовите `/setup` ещё раз.
+2. Добавьте бота в супергруппу и выдайте админку с правом **Manage topics**.
+3. В группе: **Settings → Topics** → включить.
+4. Проверьте настройки:
+   `https://<worker>/debug/group?chat=<id группы>&secret=<WEBHOOK_SECRET>`.
+   В ответе должны быть `privacy_ok: true`, `topics_ok: true`, `admin_ok: true`.
+5. В General напишите `/new Тест` — бот создаст тему и привяжет к ней диалог.
+
+После деплоя новой схемы примените миграцию D1 (см. раздел «Хранилище»):
+
+```bash
+npx wrangler d1 migrations apply tg-llm-bot --remote
+```
+
 ## 7. Первая настройка в чате
 
 ```
@@ -226,10 +243,11 @@ curl -X POST http://localhost:8787/webhook \
 
 | Запрос | Что показывает |
 |---|---|
-| `/debug/state?chat=<id>` | провайдер, модель, зрение, лимиты, диалог (читает D1) |
+| `/debug/state?chat=<id>&thread=<id>` | провайдер, модель, зрение, лимиты, диалог (читает D1) |
 | `/debug/provider?provider=nvidia` | доступность API из воркера, статус, cf-ray |
 | `/debug/vision?provider=nvidia` | полный круг: картинка → модель → ответ |
-| `/debug/runner?chat=<id>` | очередь генерации |
+| `/debug/group?chat=<id>` | форум: privacy, topics, права бота на Manage topics |
+| `/debug/runner?chat=<id>&thread=<id>` | очередь генерации (для темы — с thread) |
 
 ```bash
 curl "https://tg-llm-bot.<sub>.workers.dev/debug/state?secret=$WH&chat=12345"

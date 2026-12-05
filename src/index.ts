@@ -1,10 +1,11 @@
 import type { Env, TgUpdate } from './types'
+import { runnerKey } from './target'
 import { handleUpdate } from './bot'
 import { ADMIN_ONLY_COMMANDS, BOT_COMMANDS } from './commands'
 import { adminId } from './access'
 import { getProviders } from './providers'
 import {
-  getCurrentDialog,
+  getDialogForTarget,
   loadImage,
   loadUser,
   modelSupportsVision,
@@ -81,8 +82,84 @@ export default {
     }
 
     /**
+     * Проверка форум-группы:
+     *   /debug/group?chat=<id>&secret=<WEBHOOK_SECRET>
+     * Показывает, включены ли темы, видит ли бот все сообщения и хватает ли прав.
+     */
+    if (request.method === 'GET' && url.pathname === '/debug/group') {
+      if (!env.WEBHOOK_SECRET || url.searchParams.get('secret') !== env.WEBHOOK_SECRET) {
+        return json({ ok: false, error: 'forbidden' }, 403)
+      }
+      const chatId = Number(url.searchParams.get('chat'))
+      if (!Number.isFinite(chatId) || chatId === 0) {
+        return json({ ok: false, error: 'chat required (id группы, например -100...)' }, 400)
+      }
+
+      try {
+        const me = (await telegram(env, 'getMe', {})) as {
+          ok?: boolean
+          result?: { id: number; username?: string; can_read_all_group_messages?: boolean }
+        }
+        const chat = (await telegram(env, 'getChat', { chat_id: chatId })) as {
+          ok?: boolean
+          result?: {
+            id: number
+            type?: string
+            title?: string
+            is_forum?: boolean
+            permissions?: Record<string, boolean>
+          }
+        }
+        const member =
+          me.result?.id != null
+            ? ((await telegram(env, 'getChatMember', {
+                chat_id: chatId,
+                user_id: me.result.id,
+              })) as { ok?: boolean; result?: { status?: string; can_manage_topics?: boolean } })
+            : null
+
+        const bot = me.result
+        const group = chat.result
+        const rights = member?.result
+
+        return json({
+          ok: true,
+          bot: {
+            id: bot?.id ?? null,
+            username: bot?.username ?? null,
+            can_read_all_group_messages: bot?.can_read_all_group_messages ?? null,
+            privacy_ok: bot?.can_read_all_group_messages === true,
+          },
+          chat: {
+            id: group?.id ?? chatId,
+            type: group?.type ?? null,
+            title: group?.title ?? null,
+            is_forum: group?.is_forum ?? null,
+            topics_ok: group?.is_forum === true,
+          },
+          member: {
+            status: rights?.status ?? null,
+            can_manage_topics: rights?.can_manage_topics ?? null,
+            admin_ok: rights?.status === 'administrator' || rights?.status === 'creator',
+          },
+          hints: [
+            bot?.can_read_all_group_messages === true
+              ? null
+              : 'В @BotFather: /setprivacy → Disable, затем вызовите /setup?secret=...',
+            group?.is_forum === true ? null : 'Включите темы: настройки группы → Topics',
+            rights?.can_manage_topics === true
+              ? null
+              : 'Выдайте боту админку с правом «Manage topics»',
+          ].filter(Boolean),
+        })
+      } catch (e) {
+        return json({ ok: false, error: e instanceof Error ? e.message : String(e) }, 502)
+      }
+    }
+
+    /**
      * Диагностика очереди: /debug/runner?chat=<id>&secret=<WEBHOOK_SECRET>
-     * Показывает, что сейчас генерируется и сколько в очереди.
+     * Для темы добавьте &thread=<message_thread_id>.
      */
     if (request.method === 'GET' && url.pathname === '/debug/runner') {
       if (!env.WEBHOOK_SECRET || url.searchParams.get('secret') !== env.WEBHOOK_SECRET) {
@@ -90,7 +167,8 @@ export default {
       }
       const chat = url.searchParams.get('chat')
       if (!chat) return json({ ok: false, error: 'chat required' }, 400)
-      const stub = env.RUNNER.get(env.RUNNER.idFromName(chat))
+      const thread = Number(url.searchParams.get('thread') || 0)
+      const stub = env.RUNNER.get(env.RUNNER.idFromName(runnerKey(Number(chat), thread)))
       const res = await stub.fetch('https://runner/status')
       return new Response(await res.text(), { headers: { 'content-type': 'application/json' } })
     }
@@ -322,16 +400,18 @@ export default {
       }
       const chat = Number(url.searchParams.get('chat'))
       if (!Number.isFinite(chat)) return json({ ok: false, error: 'chat required' }, 400)
+      const thread = Number(url.searchParams.get('thread') || 0)
 
       const user = await loadUser(env, chat)
       const def = getProviders(env)[user.provider]
       const model = user.models[user.provider] || def?.defaultModel || ''
-      const { dialog } = await getCurrentDialog(env, chat)
+      const { dialog } = await getDialogForTarget(env, chat, thread)
 
       return json({
         ok: true,
         provider: user.provider,
         model,
+        thread,
         vision: await modelSupportsVision(env, user.provider, model),
         visionModels: await visionModels(env, user.provider),
         thinking: user.thinking ?? 'off',

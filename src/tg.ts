@@ -1,5 +1,18 @@
 import type { Env } from './types'
+import type { SendTarget } from './target'
 import { markdownToHtml } from './markdown'
+
+type ChatRef = number | SendTarget
+
+function chatRef(ref: ChatRef): SendTarget {
+  return typeof ref === 'number' ? { chatId: ref } : ref
+}
+
+/** Только создающие вызовы Telegram принимают message_thread_id. */
+function threadField(ref: ChatRef): { message_thread_id?: number } {
+  const { threadId } = chatRef(ref)
+  return threadId && threadId > 0 ? { message_thread_id: threadId } : {}
+}
 
 export class TelegramError extends Error {
   constructor(
@@ -70,16 +83,18 @@ export function chunkText(text: string, limit = 3800): string[] {
 /** Отправка «как есть», без разметки. */
 export async function sendPlain(
   env: Env,
-  chatId: number,
+  chat: ChatRef,
   text: string,
   opts: { replyTo?: number; keyboard?: unknown; limit?: number } = {},
 ): Promise<number | null> {
+  const target = chatRef(chat)
   let lastId: number | null = null
   const parts = chunkText(text, opts.limit ?? 3800)
   for (let i = 0; i < parts.length; i++) {
     try {
       const res = await tgCall<{ message_id: number }>(env, 'sendMessage', {
-        chat_id: chatId,
+        chat_id: target.chatId,
+        ...threadField(target),
         text: parts[i],
         disable_web_page_preview: true,
         ...(opts.keyboard ? { reply_markup: opts.keyboard } : {}),
@@ -100,10 +115,11 @@ export async function sendPlain(
  */
 export async function sendMessage(
   env: Env,
-  chatId: number,
+  chat: ChatRef,
   markdown: string,
   opts: { replyTo?: number; keyboard?: unknown; strict?: boolean } = {},
 ): Promise<number | null> {
+  const target = chatRef(chat)
   let lastId: number | null = null
   // конвертируем по кускам, чтобы разрезать markdown, а не HTML-теги
   const parts = chunkText(markdown, 3000)
@@ -112,7 +128,8 @@ export async function sendMessage(
     const part = parts[i]!
     const html = markdownToHtml(part)
     const base = {
-      chat_id: chatId,
+      chat_id: target.chatId,
+      ...threadField(target),
       disable_web_page_preview: true,
       ...(opts.keyboard ? { reply_markup: opts.keyboard } : {}),
       ...(opts.replyTo && i === 0 ? { reply_to_message_id: opts.replyTo } : {}),
@@ -153,13 +170,13 @@ export async function sendMessage(
  */
 export async function editMessage(
   env: Env,
-  chatId: number,
+  chat: ChatRef,
   messageId: number,
   text: string,
   opts: { html?: boolean; keyboard?: unknown; plain?: boolean } = {},
 ): Promise<boolean> {
   const base = {
-    chat_id: chatId,
+    chat_id: chatRef(chat).chatId,
     message_id: messageId,
     disable_web_page_preview: true,
     ...(opts.keyboard ? { reply_markup: opts.keyboard } : {}),
@@ -195,14 +212,16 @@ export async function editMessage(
  */
 export async function sendDocument(
   env: Env,
-  chatId: number,
+  chat: ChatRef,
   filename: string,
   content: string,
   opts: { caption?: string; mime?: string } = {},
 ): Promise<number | null> {
+  const target = chatRef(chat)
   const base = (env.TELEGRAM_API_BASE || 'https://api.telegram.org').replace(/\/+$/, '')
   const form = new FormData()
-  form.append('chat_id', String(chatId))
+  form.append('chat_id', String(target.chatId))
+  if (target.threadId && target.threadId > 0) form.append('message_thread_id', String(target.threadId))
   form.append(
     'document',
     new Blob([content], { type: opts.mime ?? 'text/markdown; charset=utf-8' }),
@@ -360,9 +379,13 @@ function base64(bytes: Uint8Array): string {
   return btoa(out)
 }
 
-export async function sendTyping(env: Env, chatId: number): Promise<void> {
+export async function sendTyping(env: Env, chat: ChatRef): Promise<void> {
   try {
-    await tgCall(env, 'sendChatAction', { chat_id: chatId, action: 'typing' })
+    await tgCall(env, 'sendChatAction', {
+      chat_id: chatRef(chat).chatId,
+      ...threadField(chat),
+      action: 'typing',
+    })
   } catch {
     /* не критично */
   }
@@ -376,9 +399,9 @@ export async function answerCallback(env: Env, id: string, text?: string): Promi
   }
 }
 
-export async function deleteMessage(env: Env, chatId: number, messageId: number): Promise<void> {
+export async function deleteMessage(env: Env, chat: ChatRef, messageId: number): Promise<void> {
   try {
-    await tgCall(env, 'deleteMessage', { chat_id: chatId, message_id: messageId })
+    await tgCall(env, 'deleteMessage', { chat_id: chatRef(chat).chatId, message_id: messageId })
   } catch {
     /* в группах может не хватить прав — не критично */
   }

@@ -1,4 +1,5 @@
 import type { ApiMessage, ChatMsg, ChatResult, ContentPart, Env, ThinkLevel, ToolCall } from './types'
+import { targetOf, type SendTarget } from './target'
 import { loadDialog, loadImage, resolveApiKey, saveDialog, titleFrom } from './db'
 import { getProviders } from './providers'
 import { streamChat, completeChat, humanizeLlmError, LlmError } from './llm'
@@ -82,6 +83,8 @@ export type JobStatus =
 export interface Job {
   id: string
   chatId: number
+  /** id темы форум-группы; undefined — личка или General */
+  threadId?: number
   userId: number
   updateId: number
   dialogId: string
@@ -128,6 +131,8 @@ export interface Job {
 
 export interface EnqueueInput {
   chatId: number
+  /** id темы форум-группы; undefined — личка или General */
+  threadId?: number
   userId: number
   updateId: number
   dialogId: string
@@ -214,6 +219,7 @@ export class ChatRunner {
     const job: Job = {
       id: `j${Date.now().toString(36)}${Math.random().toString(36).slice(2, 4)}`,
       chatId: input.chatId,
+      threadId: input.threadId,
       userId: input.userId,
       updateId: input.updateId,
       dialogId: input.dialogId,
@@ -301,7 +307,7 @@ export class ChatRunner {
     job.confirmId =
       (await sendPlain(
         this.env,
-        job.chatId,
+        targetOf(job.chatId, job.threadId),
         [
           `⚠️ Ответ может быть очень длинным: до ${job.maxOut.toLocaleString('ru-RU')} токенов,`,
           `это примерно ${minutes} мин генерации и дороже обычного.`,
@@ -372,7 +378,7 @@ export class ChatRunner {
     // «Печатает…» живёт ~5 с и сбрасывается любой отправкой бота. При
     // включённых размышлениях счётчик и так показывает активность, поэтому
     // шлём его только когда превью ещё нет, и не больше трёх раз.
-    const stopTyping = job.think === 'off' ? this.startTyping(job.chatId) : () => {}
+    const stopTyping = job.think === 'off' ? this.startTyping(targetOf(job.chatId, job.threadId)) : () => {}
 
     try {
       const res = await this.runSegment(job)
@@ -422,7 +428,7 @@ export class ChatRunner {
   /** Отправка ошибки в отдельном alarm, чтобы у неё был бюджет подзапросов. */
   private async deliverFailure(job: Job): Promise<void> {
     job.failureAttempts = (job.failureAttempts ?? 0) + 1
-    const id = await sendMessage(this.env, job.chatId, job.error || '⚠️ Не удалось получить ответ.')
+    const id = await sendMessage(this.env, targetOf(job.chatId, job.threadId), job.error || '⚠️ Не удалось получить ответ.')
     if (!id && job.failureAttempts < 3) {
       await this.upsertJob(job)
       await this.state.storage.setAlarm(Date.now() + 2_000)
@@ -431,12 +437,12 @@ export class ChatRunner {
     await this.dropJob(job)
   }
 
-  private startTyping(chatId: number): () => void {
+  private startTyping(target: SendTarget): () => void {
     let active = true
     let sent = 0
     const loop = async () => {
       while (active && sent < 3) {
-        await sendTyping(this.env, chatId)
+        await sendTyping(this.env, target)
         sent++
         for (let i = 0; i < 40 && active; i++) await sleep(250)
       }
@@ -644,10 +650,10 @@ export class ChatRunner {
       if (this.canUi(job)) {
         this.spendUi(job)
         if (job.previewId) {
-          await editMessage(this.env, job.chatId, job.previewId, status, { plain: true })
+          await editMessage(this.env, targetOf(job.chatId, job.threadId), job.previewId, status, { plain: true })
         } else {
           // без превью пользователь не должен сидеть в тишине
-          job.previewId = (await sendPlain(this.env, job.chatId, status)) ?? undefined
+          job.previewId = (await sendPlain(this.env, targetOf(job.chatId, job.threadId), status)) ?? undefined
         }
       }
 
@@ -767,7 +773,7 @@ export class ChatRunner {
         if (!job.previewId) {
           if (previewUnavailable || !this.canUi(job)) return
           this.spendUi(job)
-          const id = await sendPlain(this.env, job.chatId, this.previewText(full))
+          const id = await sendPlain(this.env, targetOf(job.chatId, job.threadId), this.previewText(full))
           if (id) {
             job.previewId = id
             lastEdit = now
@@ -781,7 +787,7 @@ export class ChatRunner {
         this.spendUi(job)
         lastEdit = now
         edits++
-        await editMessage(this.env, job.chatId, job.previewId, this.previewText(full), { plain: true })
+        await editMessage(this.env, targetOf(job.chatId, job.threadId), job.previewId, this.previewText(full), { plain: true })
       },
 
       onReasoning: async (fullReasoning: string) => {
@@ -794,7 +800,7 @@ export class ChatRunner {
         if (!job.reasoningId) {
           if (reasoningUnavailable || !this.canUi(job)) return
           this.spendUi(job)
-          const id = await sendPlain(this.env, job.chatId, text)
+          const id = await sendPlain(this.env, targetOf(job.chatId, job.threadId), text)
           if (id) {
             job.reasoningId = id
             lastReasoningEdit = now
@@ -810,7 +816,7 @@ export class ChatRunner {
         this.spendUi(job)
         lastReasoningEdit = now
         reasoningEdits++
-        await editMessage(this.env, job.chatId, job.reasoningId, text, { plain: true })
+        await editMessage(this.env, targetOf(job.chatId, job.threadId), job.reasoningId, text, { plain: true })
       },
     }
   }
@@ -990,7 +996,7 @@ export class ChatRunner {
       console.error('saveTurn failed', e)
     }
     await this.deliverReasoning(job)
-    await this.sendDoneNotice(job.chatId)
+    await this.sendDoneNotice(job)
     await this.dropJob(job)
   }
 
@@ -1034,11 +1040,12 @@ export class ChatRunner {
    * Один send + один delete вместо четырёх правок: на бесплатном плане
    * каждый вызов Telegram — это внешний подзапрос.
    */
-  private async sendDoneNotice(chatId: number): Promise<void> {
-    const id = await sendPlain(this.env, chatId, '✅ Модель закончила отвечать')
+  private async sendDoneNotice(job: Job): Promise<void> {
+    const target = targetOf(job.chatId, job.threadId)
+    const id = await sendPlain(this.env, target, '✅ Модель закончила отвечать')
     if (!id) return
     await sleep(4_000)
-    await deleteMessage(this.env, chatId, id)
+    await deleteMessage(this.env, target, id)
   }
 
   private async finishCancelled(job: Job): Promise<void> {
@@ -1046,14 +1053,14 @@ export class ChatRunner {
     if (job.previewId) {
       await editMessage(
         this.env,
-        job.chatId,
+        targetOf(job.chatId, job.threadId),
         job.previewId,
         `${job.textSoFar.slice(0, SINGLE_LIMIT - 200) || '_'}
 \n\n⏹ Остановлено`,
         { plain: true },
       )
     } else {
-      await sendMessage(this.env, job.chatId, '⏹ Генерация остановлена.')
+      await sendMessage(this.env, targetOf(job.chatId, job.threadId), '⏹ Генерация остановлена.')
     }
     await this.deliverReasoning(job)
     await this.dropJob(job)
@@ -1074,7 +1081,7 @@ export class ChatRunner {
       const firstOk = await this.deliverText(job, parts[0]!)
       let restOk = true
       for (const part of parts.slice(1)) {
-        const id = await sendMessage(this.env, job.chatId, part, { strict: true })
+        const id = await sendMessage(this.env, targetOf(job.chatId, job.threadId), part, { strict: true })
         if (!id) restOk = false
       }
       return firstOk && restOk
@@ -1094,7 +1101,7 @@ export class ChatRunner {
     const noteOk = await this.deliverText(job, note)
     const docId = await sendDocument(
       this.env,
-      job.chatId,
+      targetOf(job.chatId, job.threadId),
       `answer-${timestamp()}.md`,
       fileSafe(answer),
       { caption: `Полный ответ · ${job.model}` },
@@ -1105,10 +1112,10 @@ export class ChatRunner {
   /** Правка превью, а при её сбое — отправка нового сообщения. */
   private async deliverText(job: Job, text: string): Promise<boolean> {
     if (job.previewId) {
-      if (await editMessage(this.env, job.chatId, job.previewId, text, { html: true })) return true
-      if (await editMessage(this.env, job.chatId, job.previewId, text, { plain: true })) return true
+      if (await editMessage(this.env, targetOf(job.chatId, job.threadId), job.previewId, text, { html: true })) return true
+      if (await editMessage(this.env, targetOf(job.chatId, job.threadId), job.previewId, text, { plain: true })) return true
     }
-    return (await sendMessage(this.env, job.chatId, text, { strict: true })) !== null
+    return (await sendMessage(this.env, targetOf(job.chatId, job.threadId), text, { strict: true })) !== null
   }
 
   private async deliverReasoning(job: Job): Promise<void> {
@@ -1117,9 +1124,9 @@ export class ChatRunner {
 
     const summary = `🧠 Размышления: ${reasoning.length.toLocaleString('ru-RU')} символов, ${humanSize(reasoning)}`
     if (job.reasoningId) {
-      await editMessage(this.env, job.chatId, job.reasoningId, summary, { plain: true })
+      await editMessage(this.env, targetOf(job.chatId, job.threadId), job.reasoningId, summary, { plain: true })
     } else {
-      await sendMessage(this.env, job.chatId, summary)
+      await sendMessage(this.env, targetOf(job.chatId, job.threadId), summary)
     }
 
     const header = [
@@ -1133,7 +1140,7 @@ export class ChatRunner {
       '',
     ].join('\n')
 
-    await sendDocument(this.env, job.chatId, `reasoning-${timestamp()}.md`, fileSafe(header + reasoning), {
+    await sendDocument(this.env, targetOf(job.chatId, job.threadId), `reasoning-${timestamp()}.md`, fileSafe(header + reasoning), {
       caption: 'Размышления нейросети',
     })
   }

@@ -1,8 +1,9 @@
 import type { Env } from './types'
+import type { SendTarget } from './target'
 import { editMessage, sendMessage } from './tg'
 import { getProviders } from './providers'
 import { isAdmin } from './access'
-import { getCurrentDialog } from './db'
+import { getDialogForTarget, loadUser } from './db'
 import { thinkLabel, type ThinkLevel } from './reasoning'
 
 /**
@@ -12,6 +13,7 @@ import { thinkLabel, type ThinkLevel } from './reasoning'
 
 export type HelpSection =
   | 'dialogs'
+  | 'groups'
   | 'model'
   | 'internet'
   | 'limits'
@@ -43,6 +45,20 @@ const SECTIONS: SectionDef[] = [
       '`/clear` — очистить сообщения',
       '`/delete [номер]` — удалить диалог',
       '`/context` — что сейчас в контексте',
+    ],
+  },
+  {
+    id: 'groups',
+    title: 'Группы и темы',
+    emoji: '🗂',
+    lines: [
+      'В форум-группе каждая тема — отдельный диалог.',
+      '`/new <название>` — создать тему (в General)',
+      'В теме работают `/model`, `/think`, `/web`, `/system`, `/clear`, `/rename`, `/status`.',
+      'В General — управление: `/new`, `/chats`, `/help`.',
+      '',
+      'Боту нужны права администратора с «Manage topics»,',
+      'а privacy mode в @BotFather должен быть выключен.',
     ],
   },
   {
@@ -143,8 +159,8 @@ function sectionKeyboard(sections: SectionDef[]): { inline_keyboard: Array<Array
 const BACK = { inline_keyboard: [[{ text: '← Разделы', callback_data: 'hp:menu' }]] }
 
 /** Короткая строка состояния для /start и /help. */
-export async function statusLine(env: Env, chatId: number): Promise<string> {
-  const { user, dialog } = await getCurrentDialog(env, chatId)
+export async function statusLine(env: Env, target: SendTarget): Promise<string> {
+  const user = await loadUser(env, target.chatId)
   const def = getProviders(env)[user.provider]
   const model = user.models[user.provider] ?? def?.defaultModel ?? '—'
   const web = user.web !== false ? 'вкл' : 'выкл'
@@ -155,12 +171,13 @@ export async function statusLine(env: Env, chatId: number): Promise<string> {
       ? 'off'
       : (user.thinking ?? 'off')
 
-  return [
-    `Модель: ${shortModel(model)}`,
-    `Интернет: ${web}`,
-    `Размышления: ${thinkShort}`,
-    `Диалог: «${dialog.title}»`,
-  ].join(' · ')
+  const lines = [`Модель: ${shortModel(model)}`, `Интернет: ${web}`, `Размышления: ${thinkShort}`]
+  // В General форум-группы диалога нет — не создаём его ради строки статуса.
+  if (target.chatId > 0 || target.threadId) {
+    const { dialog } = await getDialogForTarget(env, target.chatId, target.threadId ?? 0)
+    lines.push(`Диалог: «${dialog.title}»`)
+  }
+  return lines.join(' · ')
 }
 
 function shortModel(model: string): string {
@@ -170,8 +187,14 @@ function shortModel(model: string): string {
 }
 
 /** /start — не больше пяти строк и четыре кнопки. */
-export async function showStart(env: Env, chatId: number): Promise<void> {
-  const line = await statusLine(env, chatId)
+export async function showStart(env: Env, target: SendTarget): Promise<void> {
+  const line = await statusLine(env, target)
+  const inGroup = target.chatId < 0
+  const hint = inGroup
+    ? target.threadId
+      ? 'Пишите вопрос прямо в этой теме — она и есть диалог.'
+      : 'Это General. Создайте тему: /new <название>.'
+    : 'Напишите вопрос, пришлите фото, файл или голосовое.'
 
   const rows = [
     [
@@ -179,15 +202,15 @@ export async function showStart(env: Env, chatId: number): Promise<void> {
       { text: '🧠 Модель', callback_data: 'hp:model' },
     ],
     [
+      { text: '🗂 Группы', callback_data: 'hp:groups' },
       { text: '📖 Все команды', callback_data: 'hp:all' },
-      { text: '📎 Возможности', callback_data: 'hp:misc' },
     ],
   ]
 
   await sendMessage(
     env,
-    chatId,
-    ['🤖 **tg-llm-bot**', '', line, '', 'Напишите вопрос, пришлите фото, файл или голосовое.'].join('\n'),
+    target,
+    ['🤖 **tg-llm-bot**', '', line, '', hint].join('\n'),
     { keyboard: { inline_keyboard: rows } },
   )
 }
@@ -195,7 +218,7 @@ export async function showStart(env: Env, chatId: number): Promise<void> {
 /** /help — меню или конкретный раздел. */
 export async function showHelp(
   env: Env,
-  chatId: number,
+  target: SendTarget,
   userId: number,
   section?: string,
   editTo?: number,
@@ -211,7 +234,7 @@ export async function showHelp(
       'Ключи хранятся зашифрованными, история — только рабочий контекст.',
     ].join('\n')
 
-    await deliver(env, chatId, text, editTo, BACK)
+    await deliver(env, target, text, editTo, BACK)
     return
   }
 
@@ -222,27 +245,27 @@ export async function showHelp(
       '',
       ...found.lines,
       '',
-      await statusLine(env, chatId),
+      await statusLine(env, target),
     ].join('\n')
 
-    await deliver(env, chatId, text, editTo, BACK)
+    await deliver(env, target, text, editTo, BACK)
     return
   }
 
-  const text = ['📖 **Справка**', '', await statusLine(env, chatId), '', 'Выберите раздел:'].join('\n')
-  await deliver(env, chatId, text, editTo, sectionKeyboard(sections))
+  const text = ['📖 **Справка**', '', await statusLine(env, target), '', 'Выберите раздел:'].join('\n')
+  await deliver(env, target, text, editTo, sectionKeyboard(sections))
 }
 
 async function deliver(
   env: Env,
-  chatId: number,
+  target: SendTarget,
   text: string,
   editTo: number | undefined,
   keyboard: unknown,
 ): Promise<void> {
   if (editTo) {
-    const ok = await editMessage(env, chatId, editTo, text, { html: true, keyboard })
+    const ok = await editMessage(env, target, editTo, text, { html: true, keyboard })
     if (ok) return
   }
-  await sendMessage(env, chatId, text, { keyboard })
+  await sendMessage(env, target, text, { keyboard })
 }

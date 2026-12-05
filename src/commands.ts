@@ -1,5 +1,6 @@
 import type { Env, TgMessage } from './types'
-import { deleteMessage, editMessage, sendMessage } from './tg'
+import { targetOf, type SendTarget } from './target'
+import { deleteMessage, editMessage, sendMessage, tgCall } from './tg'
 import { getProviders, isFreeModel } from './providers'
 import { fetchModels, humanizeLlmError } from './llm'
 import { isChatModel, visionByName } from './providers'
@@ -27,7 +28,7 @@ import {
   createDialog,
   deleteApiKey,
   deleteDialog,
-  getCurrentDialog,
+  getDialogForTarget,
   getModelCache,
   getModelCacheFull,
   hasStoredApiKey,
@@ -74,41 +75,103 @@ export interface CommandContext {
   msg: TgMessage
   chatId: number
   userId: number
+  /** id темы форум-группы; undefined — личка или General */
+  threadId?: number
+  /** Куда отвечать: чат + тема */
+  target: SendTarget
+  /** Группа: General — управление, тема — диалог */
+  isGroup?: boolean
 }
 
 export async function handleCommand(ctx: CommandContext, command: string, args: string): Promise<boolean> {
   switch (command) {
     case 'start':
-      await showStart(ctx.env, ctx.chatId)
+      await showStart(ctx.env, ctx.target)
       return true
 
     case 'help':
-      await showHelp(ctx.env, ctx.chatId, ctx.userId, args.trim() || undefined)
+      await showHelp(ctx.env, ctx.target, ctx.userId, args.trim() || undefined)
       return true
 
     case 'new': {
-      const title = args.trim() ? titleFrom(args) : 'Новый диалог'
+      const raw = args.trim()
+      const title = raw ? titleFrom(raw) : 'Новый диалог'
+
+      // В теме новая тема не создаётся: General — единственная управляющая комната.
+      if (ctx.isGroup && ctx.threadId) {
+        await sendMessage(
+          ctx.env,
+          ctx.target,
+          '🆕 Новая тема создаётся в General: `/new <название>`.',
+        )
+        return true
+      }
+
+      if (ctx.isGroup) {
+        const name = (raw || 'Новый диалог').replace(/\s+/g, ' ').trim().slice(0, 128) || 'Новый диалог'
+        try {
+          const created = await tgCall<{ message_thread_id: number }>(ctx.env, 'createForumTopic', {
+            chat_id: ctx.chatId,
+            name,
+          })
+          const threadId = created.message_thread_id
+          const dialog = await createDialog(ctx.env, ctx.chatId, name, threadId)
+          const topicTarget = targetOf(ctx.chatId, threadId)
+          await sendMessage(
+            ctx.env,
+            topicTarget,
+            [
+              `🆕 Тема «${dialog.title}» создана — это отдельный диалог.`,
+              'Модель и системный промпт начинаются с чистого листа.',
+              '',
+              'Пишите вопрос прямо здесь. Список тем — /chats в General.',
+            ].join('\n'),
+          )
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e)
+          await sendMessage(
+            ctx.env,
+            ctx.target,
+            [
+              '❌ Не удалось создать тему.',
+              'Проверьте, что бот — админ группы с правом «Manage topics».',
+              '',
+              msg,
+            ].join('\n'),
+          )
+        }
+        return true
+      }
+
       const dialog = await createDialog(ctx.env, ctx.chatId, title)
       await sendMessage(
         ctx.env,
-        ctx.chatId,
+        ctx.target,
         `🆕 Новый диалог: «${dialog.title}».\nМодель и системный промпт начинаются с чистого листа.\n\nВсе диалоги: /chats`,
       )
       return true
     }
 
     case 'chats':
-      await showChats(ctx.env, ctx.chatId)
+      if (ctx.isGroup && ctx.threadId) {
+        await sendMessage(ctx.env, ctx.target, '📚 Список тем — в General: /chats')
+        return true
+      }
+      await showChats(ctx.env, ctx.target, ctx.threadId)
       return true
 
     case 'last': {
-      const { dialog } = await getCurrentDialog(ctx.env, ctx.chatId)
-      const last = [...dialog.messages].reverse().find((m) => m.role === 'assistant')
-      if (!last) {
-        await sendMessage(ctx.env, ctx.chatId, 'В текущем диалоге ещё нет ответов модели.')
+      if (ctx.isGroup && !ctx.threadId) {
+        await sendMessage(ctx.env, ctx.target, 'В General нет диалога. Откройте тему или создайте /new.')
         return true
       }
-      await sendMessage(ctx.env, ctx.chatId, last.content)
+      const { dialog } = await getDialogForTarget(ctx.env, ctx.chatId, ctx.threadId ?? 0)
+      const last = [...dialog.messages].reverse().find((m) => m.role === 'assistant')
+      if (!last) {
+        await sendMessage(ctx.env, ctx.target, 'В текущем диалоге ещё нет ответов модели.')
+        return true
+      }
+      await sendMessage(ctx.env, ctx.target, last.content)
       return true
     }
 
@@ -117,9 +180,13 @@ export async function handleCommand(ctx: CommandContext, command: string, args: 
       return true
 
     case 'switch': {
+      if (ctx.isGroup) {
+        await sendMessage(ctx.env, ctx.target, 'В группе диалог выбирается темой. Переключение не нужно.')
+        return true
+      }
       const arg = args.trim()
       if (!arg) {
-        await showChats(ctx.env, ctx.chatId)
+        await showChats(ctx.env, ctx.target, ctx.threadId)
         return true
       }
       await switchByArg(ctx, arg)
@@ -129,26 +196,46 @@ export async function handleCommand(ctx: CommandContext, command: string, args: 
     case 'rename': {
       const title = args.trim()
       if (!title) {
-        await sendMessage(ctx.env, ctx.chatId, 'Использование: /rename <новое название>')
+        await sendMessage(ctx.env, ctx.target, 'Использование: /rename <новое название>')
         return true
       }
-      const { dialog } = await getCurrentDialog(ctx.env, ctx.chatId)
-      const ok = await renameDialog(ctx.env, ctx.chatId, dialog.id, title)
-      await sendMessage(ctx.env, ctx.chatId, ok ? `✏️ Диалог теперь называется «${titleFrom(title)}».` : 'Не удалось переименовать.')
+      if (ctx.isGroup && !ctx.threadId) {
+        await sendMessage(ctx.env, ctx.target, 'В General переименовывать нечего. Откройте тему.')
+        return true
+      }
+      const { dialog } = await getDialogForTarget(ctx.env, ctx.chatId, ctx.threadId ?? 0)
+      const clean = title.replace(/\s+/g, ' ').trim().slice(0, 128)
+      if (ctx.threadId) {
+        try {
+          await tgCall(ctx.env, 'editForumTopic', {
+            chat_id: ctx.chatId,
+            message_thread_id: ctx.threadId,
+            name: clean,
+          })
+        } catch (e) {
+          console.error('editForumTopic failed', e)
+        }
+      }
+      const ok = await renameDialog(ctx.env, ctx.chatId, dialog.id, clean)
+      await sendMessage(ctx.env, ctx.target, ok ? `✏️ Диалог теперь называется «${titleFrom(clean)}».` : 'Не удалось переименовать.')
       return true
     }
 
     case 'clear':
     case 'reset': {
-      const { dialog } = await getCurrentDialog(ctx.env, ctx.chatId)
+      if (ctx.isGroup && !ctx.threadId) {
+        await sendMessage(ctx.env, ctx.target, 'В General нечего очищать. Откройте тему.')
+        return true
+      }
+      const { dialog } = await getDialogForTarget(ctx.env, ctx.chatId, ctx.threadId ?? 0)
       dialog.messages = []
       await saveDialog(ctx.env, ctx.chatId, dialog)
-      await sendMessage(ctx.env, ctx.chatId, `🧹 Диалог «${dialog.title}» очищен. Модель и системный промпт остались.`)
+      await sendMessage(ctx.env, ctx.target, `🧹 Диалог «${dialog.title}» очищен. Модель и системный промпт остались.`)
       return true
     }
 
     case 'model':
-      await showModels(ctx.env, ctx.chatId, await providerOf(ctx), 0, args.trim() || undefined)
+      await showModels(ctx.env, ctx.target, await providerOf(ctx), 0, args.trim() || undefined)
       return true
 
     case 'provider':
@@ -204,7 +291,15 @@ export async function handleCommand(ctx: CommandContext, command: string, args: 
       return true
 
     case 'whoami':
-      await sendMessage(ctx.env, ctx.chatId, `user_id: \`${ctx.userId}\`\nchat_id: \`${ctx.chatId}\``)
+      await sendMessage(
+        ctx.env,
+        ctx.target,
+        [
+          `user_id: \`${ctx.userId}\``,
+          `chat_id: \`${ctx.chatId}\``,
+          `thread_id: \`${ctx.threadId ?? 0}\``,
+        ].join('\n'),
+      )
       return true
 
     case 'users':
@@ -215,7 +310,7 @@ export async function handleCommand(ctx: CommandContext, command: string, args: 
       return true
 
     default:
-      await sendMessage(ctx.env, ctx.chatId, 'Не знаю такую команду. /help')
+      await sendMessage(ctx.env, ctx.target, 'Не знаю такую команду. /help')
       return true
   }
 }
@@ -224,7 +319,7 @@ export async function handleCommand(ctx: CommandContext, command: string, args: 
 
 async function handleAdminCommand(ctx: CommandContext, command: string, args: string): Promise<void> {
   if (!isAdmin(ctx.env, ctx.userId)) {
-    await sendMessage(ctx.env, ctx.chatId, '🔒 Команда только для администратора бота.')
+    await sendMessage(ctx.env, ctx.target, '🔒 Команда только для администратора бота.')
     return
   }
 
@@ -233,27 +328,27 @@ async function handleAdminCommand(ctx: CommandContext, command: string, args: st
   if (command === 'users') {
     const list = await listAccess(ctx.env, 'approved')
     if (list.length === 0) {
-      await sendMessage(ctx.env, ctx.chatId, 'Пока никого, кроме вас. /pending — заявки.')
+      await sendMessage(ctx.env, ctx.target, 'Пока никого, кроме вас. /pending — заявки.')
       return
     }
     const lines = list.map(
       (e, i) => `${i + 1}. ${e.username ? `@${e.username}` : e.firstName ?? '—'} · id ${e.userId}`,
     )
-    await sendMessage(ctx.env, ctx.chatId, `👥 Доступ имеют ${list.length}:\n\n${lines.join('\n')}`)
+    await sendMessage(ctx.env, ctx.target, `👥 Доступ имеют ${list.length}:\n\n${lines.join('\n')}`)
     return
   }
 
   if (command === 'pending') {
     const list = await listAccess(ctx.env, 'pending')
     if (list.length === 0) {
-      await sendMessage(ctx.env, ctx.chatId, 'Новых заявок нет.')
+      await sendMessage(ctx.env, ctx.target, 'Новых заявок нет.')
       return
     }
     for (const e of list.slice(0, 10)) {
       const who = e.username ? `@${e.username}` : e.firstName ?? '—'
       await sendMessage(
         ctx.env,
-        ctx.chatId,
+        ctx.target,
         `🕓 ${who} · id ${e.userId} · ${new Date(e.at).toISOString()}`,
         {
           keyboard: {
@@ -267,33 +362,33 @@ async function handleAdminCommand(ctx: CommandContext, command: string, args: st
         },
       )
     }
-    if (list.length > 10) await sendMessage(ctx.env, ctx.chatId, `…и ещё ${list.length - 10}.`)
+    if (list.length > 10) await sendMessage(ctx.env, ctx.target, `…и ещё ${list.length - 10}.`)
     return
   }
 
   if (command === 'add') {
     const id = Number(arg.replace(/\D/g, ''))
     if (!Number.isFinite(id) || id <= 0) {
-      await sendMessage(ctx.env, ctx.chatId, 'Использование: /add <telegram user id>')
+      await sendMessage(ctx.env, ctx.target, 'Использование: /add <telegram user id>')
       return
     }
     await approveUser(ctx.env, id)
-    await sendMessage(ctx.env, ctx.chatId, `✅ Доступ открыт для id ${id}.`)
+    await sendMessage(ctx.env, ctx.target, `✅ Доступ открыт для id ${id}.`)
     return
   }
 
   if (command === 'remove') {
     const id = Number(arg.replace(/\D/g, ''))
     if (!Number.isFinite(id) || id <= 0) {
-      await sendMessage(ctx.env, ctx.chatId, 'Использование: /remove <telegram user id>')
+      await sendMessage(ctx.env, ctx.target, 'Использование: /remove <telegram user id>')
       return
     }
     if (adminId(ctx.env) === id) {
-      await sendMessage(ctx.env, ctx.chatId, 'Нельзя отозвать доступ у самого админа.')
+      await sendMessage(ctx.env, ctx.target, 'Нельзя отозвать доступ у самого админа.')
       return
     }
     await removeUser(ctx.env, id)
-    await sendMessage(ctx.env, ctx.chatId, `🚫 Доступ отозван у id ${id}.`)
+    await sendMessage(ctx.env, ctx.target, `🚫 Доступ отозван у id ${id}.`)
     return
   }
 }
@@ -315,12 +410,15 @@ function ago(ts: number): string {
   return d === 1 ? 'вчера' : `${d} дн назад`
 }
 
-export async function showChats(env: Env, chatId: number, editTo?: number): Promise<void> {
-  const { items } = await listDialogs(env, chatId)
+export async function showChats(env: Env, target: SendTarget, editTo?: number): Promise<void> {
+  const chatId = target.chatId
+  const isGroup = chatId < 0
+  const { items: all } = await listDialogs(env, chatId, target.threadId ?? 0)
+  const items = isGroup ? all.filter((it) => it.meta.threadId > 0) : all
 
   if (items.length === 0) {
-    await sendMessage(env, chatId, 'Диалогов пока нет. Напишите сообщение или /new.', {
-      keyboard: { inline_keyboard: [[{ text: '🆕 Новый диалог', callback_data: 'dg:new' }]] },
+    await sendMessage(env, target, isGroup ? 'Тем пока нет. Создайте: /new <название>.' : 'Диалогов пока нет. Напишите сообщение или /new.', {
+      keyboard: { inline_keyboard: [[{ text: isGroup ? '🆕 Новая тема' : '🆕 Новый диалог', callback_data: 'dg:new' }]] },
     })
     return
   }
@@ -334,43 +432,58 @@ export async function showChats(env: Env, chatId: number, editTo?: number): Prom
     return `${it.current ? '▶️' : `${i + 1}.`} «${title(it)}» · ${count} сообщ. · ${ago(updated)}`
   })
 
-  const rows = items.slice(0, 10).map((it, i) => [
-    {
-      text: `${it.current ? '▶️ ' : `${i + 1}. `}${title(it).slice(0, 24)}`,
-      callback_data: `dg:sw:${it.meta.id}`,
-    },
-  ])
-  rows.push([{ text: '🆕 Новый диалог', callback_data: 'dg:new' }])
+  // В группе переключение не нужно: диалог выбирается темой. Кнопки вели бы
+  // в General, поэтому оставляем только создание темы.
+  const rows: Array<Array<{ text: string; callback_data: string }>> = isGroup
+    ? [[{ text: '🆕 Новая тема', callback_data: 'dg:new' }]]
+    : items.slice(0, 10).map((it, i) => [
+        {
+          text: `${it.current ? '▶️ ' : `${i + 1}. `}${title(it).slice(0, 24)}`,
+          callback_data: `dg:sw:${it.meta.id}`,
+        },
+      ])
 
-  const text = [
-    `💬 Мои диалоги (${items.length})`,
-    '',
-    ...lines,
-    '',
-    'Переключиться — кнопкой или /switch <номер>.',
-    'Удалить диалог: откройте его и /delete, либо кнопка ниже.',
-  ].join('\n')
+  const text = isGroup
+    ? [
+        `🗂 Темы (${items.length})`,
+        '',
+        ...lines,
+        '',
+        'Один топик = один диалог. Откройте нужную тему в списке группы.',
+        'Создать: /new <название>.',
+      ].join('\n')
+    : [
+        `💬 Мои диалоги (${items.length})`,
+        '',
+        ...lines,
+        '',
+        'Переключиться — кнопкой или /switch <номер>.',
+        'Удалить диалог: откройте его и /delete, либо кнопка ниже.',
+      ].join('\n')
 
-  // кнопки удаления для не-текущих диалогов
-  const delRow = items.slice(0, 5).map((it, i) => ({
-    text: `🗑 ${i + 1}`,
-    callback_data: `dg:del:${it.meta.id}`,
-  }))
-  if (delRow.length > 0) rows.push(delRow)
+  if (!isGroup) {
+    // кнопки удаления для не-текущих диалогов
+    const delRow = items.slice(0, 5).map((it, i) => ({
+      text: `🗑 ${i + 1}`,
+      callback_data: `dg:del:${it.meta.id}`,
+    }))
+    if (delRow.length > 0) rows.push(delRow)
+    rows.push([{ text: '🆕 Новый диалог', callback_data: 'dg:new' }])
+  }
 
-  if (editTo) await editMessage(env, chatId, editTo, text, { keyboard: { inline_keyboard: rows } })
-  else await sendMessage(env, chatId, text, { keyboard: { inline_keyboard: rows } })
+  if (editTo) await editMessage(env, target, editTo, text, { keyboard: { inline_keyboard: rows } })
+  else await sendMessage(env, target, text, { keyboard: { inline_keyboard: rows } })
 }
 
 async function switchByArg(ctx: CommandContext, arg: string): Promise<void> {
-  const { items } = await listDialogs(ctx.env, ctx.chatId)
+  const { items } = await listDialogs(ctx.env, ctx.chatId, ctx.threadId)
 
   const byIndex = Number(arg)
   let target = Number.isFinite(byIndex) && byIndex > 0 ? items[byIndex - 1] : undefined
   if (!target) target = items.find((it) => it.meta.id === arg || shortId(it.meta.id) === arg)
 
   if (!target) {
-    await sendMessage(ctx.env, ctx.chatId, `Диалог «${arg}» не найден. Список: /chats`)
+    await sendMessage(ctx.env, ctx.target, `Диалог «${arg}» не найден. Список: /chats`)
     return
   }
   await switchTo(ctx.env, ctx.chatId, target.meta.id)
@@ -432,29 +545,44 @@ export async function deleteDialogByCallback(env: Env, chatId: number, id: strin
     return
   }
   await deleteDialog(env, chatId, id)
-  await showChats(env, chatId, messageId)
+  await showChats(env, { chatId }, messageId)
 }
 
 async function handleDelete(ctx: CommandContext, args: string): Promise<void> {
-  const { items } = await listDialogs(ctx.env, ctx.chatId)
+  if (ctx.isGroup && !ctx.threadId) {
+    await sendMessage(ctx.env, ctx.target, 'В General нет диалога. Откройте тему, которую нужно удалить.')
+    return
+  }
+
+  const { items } = await listDialogs(ctx.env, ctx.chatId, ctx.threadId ?? 0)
+
+  // В группе «диалог» — это история темы. Саму тему не удаляем: только чистим
+  // привязку, следующее сообщение создаст новый диалог.
+  if (ctx.isGroup) {
+    const { dialog } = await getDialogForTarget(ctx.env, ctx.chatId, ctx.threadId ?? 0)
+    await deleteDialog(ctx.env, ctx.chatId, dialog.id)
+    await sendMessage(ctx.env, ctx.target, `🗑 История диалога удалена. Тема осталась — следующее сообщение начнёт новый контекст.`)
+    return
+  }
+
   if (!args.trim()) {
-    const { dialog } = await getCurrentDialog(ctx.env, ctx.chatId)
+    const { dialog } = await getDialogForTarget(ctx.env, ctx.chatId, 0)
     if (items.length <= 1) {
-      await sendMessage(ctx.env, ctx.chatId, 'Это последний диалог. Очистить содержимое: /clear')
+      await sendMessage(ctx.env, ctx.target, 'Это последний диалог. Очистить содержимое: /clear')
       return
     }
     await deleteDialog(ctx.env, ctx.chatId, dialog.id)
-    await sendMessage(ctx.env, ctx.chatId, `🗑 Диалог «${dialog.title}» удалён.`)
+    await sendMessage(ctx.env, ctx.target, `🗑 Диалог «${dialog.title}» удалён.`)
     return
   }
   const n = Number(args.trim())
   const target = Number.isFinite(n) && n > 0 ? items[n - 1] : undefined
   if (!target) {
-    await sendMessage(ctx.env, ctx.chatId, 'Не понял номер. Список: /chats')
+    await sendMessage(ctx.env, ctx.target, 'Не понял номер. Список: /chats')
     return
   }
   await deleteDialog(ctx.env, ctx.chatId, target.meta.id)
-  await sendMessage(ctx.env, ctx.chatId, `🗑 Диалог «${target.dialog?.title ?? target.meta.title}» удалён.`)
+  await sendMessage(ctx.env, ctx.target, `🗑 Диалог «${target.dialog?.title ?? target.meta.title}» удалён.`)
 }
 
 /* ------------------------------ тексты ------------------------------ */
@@ -464,43 +592,47 @@ async function providerOf(ctx: CommandContext): Promise<string> {
 }
 
 async function handleStatus(ctx: CommandContext): Promise<void> {
-  const { user, dialog } = await getCurrentDialog(ctx.env, ctx.chatId)
-  const { items } = await listDialogs(ctx.env, ctx.chatId)
+  const inGeneral = ctx.isGroup === true && !ctx.threadId
+  const user = await loadUser(ctx.env, ctx.chatId)
+  const dialog = inGeneral
+    ? null
+    : (await getDialogForTarget(ctx.env, ctx.chatId, ctx.threadId ?? 0)).dialog
+  const items = inGeneral ? [] : (await listDialogs(ctx.env, ctx.chatId, ctx.threadId ?? 0)).items
   const def = getProviders(ctx.env)[user.provider]
   const envKey = def ? ctx.env[def.keyEnv] : undefined
   const kvKey = await hasStoredApiKey(ctx.env, user.provider)
   const admin = adminId(ctx.env)
   const limits = resolveLimits(ctx.env, user, isAdmin(ctx.env, ctx.userId))
-  const chars = dialog.messages.reduce((n, m) => n + m.content.length, 0)
+  const chars = dialog ? dialog.messages.reduce((n, m) => n + m.content.length, 0) : 0
 
-  await sendMessage(
-    ctx.env,
-    ctx.chatId,
-    [
-      `Провайдер: ${def?.label ?? user.provider}`,
-      `Модель: ${user.models[user.provider] ?? def?.defaultModel ?? '—'}${(await modelSupportsVision(ctx.env, user.provider, user.models[user.provider] ?? def?.defaultModel ?? '')) ? ' 🖼 (видит картинки)' : ' (только текст)'}`,
-      `Диалог: «${dialog.title}» (${items.length} всего)`,
-      `Системный промпт: ${dialog.system ? dialog.system.slice(0, 80) : '—'}`,
-      `Ключ: ${kvKey ? 'в KV (зашифрован)' : envKey ? 'в секретах воркера' : 'нет'}`,
-      `Контекст: ${dialog.messages.length} сообщений, ${chars} символов`,
-      `Токены: ${dialog.usage.requests} запросов · вход ${dialog.usage.prompt} · выход ${dialog.usage.completion}`,
-      dialog.lastUsage
-        ? `Последний ответ: вход ${dialog.lastUsage.prompt} (кэш ${dialog.lastUsage.cached ?? 0}), выход ${dialog.lastUsage.completion}`
-        : 'Последний ответ: —',
-      `Размышления: ${thinkLabel(user.provider, user.models[user.provider] ?? def?.defaultModel ?? '', (user.thinking ?? 'off') as ThinkLevel)}`,
-      `Бюджеты размышлений: ${reasoningKnob(user.provider, user.models[user.provider] ?? def?.defaultModel ?? '').kind === 'chat_template'
-        ? (['low', 'medium', 'high'] as const)
-            .map((l) => `${l} ${formatNumber(effectiveBudget(l, limits.maxOut, user.thinkBudgets))}`)
-            .join(' · ')
-        : '—'}`,
-      `Лимиты: ответ ${formatNumber(limits.maxOut)} ток · вход ${formatNumber(limits.maxCtx)} ток`,
-      `Большие ответы: ${user.big ? 'без вопросов' : 'с подтверждением'} (/big)`,
-      `Интернет: ${user.web !== false ? 'включён' : 'выключен'} (/web)`,
-      `Админ: ${admin ?? 'не настроен'}${isAdmin(ctx.env, ctx.userId) ? ' (вы)' : ''}`,
-      `Доступ: ${isAdmin(ctx.env, ctx.userId) ? 'админ' : 'пользователь'}`,
-      `Обновлён: ${new Date(dialog.updatedAt).toISOString()}`,
-    ].join('\n'),
-  )
+  const lines = [
+    `Провайдер: ${def?.label ?? user.provider}`,
+    `Модель: ${user.models[user.provider] ?? def?.defaultModel ?? '—'}${(await modelSupportsVision(ctx.env, user.provider, user.models[user.provider] ?? def?.defaultModel ?? '')) ? ' 🖼 (видит картинки)' : ' (только текст)'}`,
+    dialog ? `Диалог: «${dialog.title}» (${items.length} всего)` : 'Диалог: — (General)',
+    dialog ? `Системный промпт: ${dialog.system ? dialog.system.slice(0, 80) : '—'}` : 'Системный промпт: —',
+    `Ключ: ${kvKey ? 'в KV (зашифрован)' : envKey ? 'в секретах воркера' : 'нет'}`,
+    dialog ? `Контекст: ${dialog.messages.length} сообщений, ${chars} символов` : 'Контекст: —',
+    dialog
+      ? `Токены: ${dialog.usage.requests} запросов · вход ${dialog.usage.prompt} · выход ${dialog.usage.completion}`
+      : 'Токены: —',
+    dialog?.lastUsage
+      ? `Последний ответ: вход ${dialog.lastUsage.prompt} (кэш ${dialog.lastUsage.cached ?? 0}), выход ${dialog.lastUsage.completion}`
+      : 'Последний ответ: —',
+    `Размышления: ${thinkLabel(user.provider, user.models[user.provider] ?? def?.defaultModel ?? '', (user.thinking ?? 'off') as ThinkLevel)}`,
+    `Бюджеты размышлений: ${reasoningKnob(user.provider, user.models[user.provider] ?? def?.defaultModel ?? '').kind === 'chat_template'
+      ? (['low', 'medium', 'high'] as const)
+          .map((l) => `${l} ${formatNumber(effectiveBudget(l, limits.maxOut, user.thinkBudgets))}`)
+          .join(' · ')
+      : '—'}`,
+    `Лимиты: ответ ${formatNumber(limits.maxOut)} ток · вход ${formatNumber(limits.maxCtx)} ток`,
+    `Большие ответы: ${user.big ? 'без вопросов' : 'с подтверждением'} (/big)`,
+    `Интернет: ${user.web !== false ? 'включён' : 'выключен'} (/web)`,
+    `Админ: ${admin ?? 'не настроен'}${isAdmin(ctx.env, ctx.userId) ? ' (вы)' : ''}`,
+    `Доступ: ${isAdmin(ctx.env, ctx.userId) ? 'админ' : 'пользователь'}`,
+    dialog ? `Обновлён: ${new Date(dialog.updatedAt).toISOString()}` : '',
+  ].filter(Boolean)
+
+  await sendMessage(ctx.env, ctx.target, lines.join('\n'))
 }
 
 async function handleThink(ctx: CommandContext, args: string): Promise<void> {
@@ -536,18 +668,18 @@ async function handleThink(ctx: CommandContext, args: string): Promise<void> {
       lines.push('Размышления приходят файлом и в контекст диалога не попадают.')
     }
 
-    await sendMessage(ctx.env, ctx.chatId, lines.join('\n'))
+    await sendMessage(ctx.env, ctx.target, lines.join('\n'))
     return
   }
 
   if (knob.kind === 'none') {
-    await sendMessage(ctx.env, ctx.chatId, `У модели ${model} нет уровней размышлений: ${knob.note ?? 'недоступно'}.`)
+    await sendMessage(ctx.env, ctx.target, `У модели ${model} нет уровней размышлений: ${knob.note ?? 'недоступно'}.`)
     return
   }
 
   const normalized = arg === 'on' || arg === 'вкл' ? 'medium' : arg === 'выкл' ? 'off' : arg
   if (!THINK_LEVELS.includes(normalized as ThinkLevel)) {
-    await sendMessage(ctx.env, ctx.chatId, 'Использование: /think off | low | medium | high')
+    await sendMessage(ctx.env, ctx.target, 'Использование: /think off | low | medium | high')
     return
   }
 
@@ -559,7 +691,7 @@ async function handleThink(ctx: CommandContext, args: string): Promise<void> {
       ? '⚡ Размышления выключены — отвечаю быстрее.'
       : `🧠 Размышления: ${thinkLabel(provider, model, normalized as ThinkLevel)}.\nФайл с размышлениями придёт после ответа.`
 
-  await sendMessage(ctx.env, ctx.chatId, note)
+  await sendMessage(ctx.env, ctx.target, note)
 }
 
 async function handleWeb(ctx: CommandContext, args: string): Promise<void> {
@@ -572,7 +704,7 @@ async function handleWeb(ctx: CommandContext, args: string): Promise<void> {
     const provider = ctx.env.GOOGLE_CSE_KEY && ctx.env.GOOGLE_CSE_CX ? 'Google (по ключу)' : 'Bing (без ключа)'
     await sendMessage(
       ctx.env,
-      ctx.chatId,
+      ctx.target,
       [
         `🌐 Интернет: ${enabled ? '✅ включён' : '❌ выключен'}`,
         `Поиск: ${provider}`,
@@ -592,24 +724,24 @@ async function handleWeb(ctx: CommandContext, args: string): Promise<void> {
   }
 
   if (!admin) {
-    await sendMessage(ctx.env, ctx.chatId, '🔒 Переключать доступ в интернет может только админ.')
+    await sendMessage(ctx.env, ctx.target, '🔒 Переключать доступ в интернет может только админ.')
     return
   }
 
   if (arg === 'on' || arg === 'вкл') {
     user.web = true
     await saveUser(ctx.env, ctx.chatId, user)
-    await sendMessage(ctx.env, ctx.chatId, '🌐 Интернет включён: ищу и открываю ссылки.')
+    await sendMessage(ctx.env, ctx.target, '🌐 Интернет включён: ищу и открываю ссылки.')
     return
   }
   if (arg === 'off' || arg === 'выкл') {
     user.web = false
     await saveUser(ctx.env, ctx.chatId, user)
-    await sendMessage(ctx.env, ctx.chatId, '📵 Интернет выключен: отвечаю только по своим знаниям.')
+    await sendMessage(ctx.env, ctx.target, '📵 Интернет выключен: отвечаю только по своим знаниям.')
     return
   }
 
-  await sendMessage(ctx.env, ctx.chatId, 'Использование: /web on | /web off')
+  await sendMessage(ctx.env, ctx.target, 'Использование: /web on | /web off')
 }
 
 async function handleVision(ctx: CommandContext, args: string): Promise<void> {
@@ -634,32 +766,32 @@ async function handleVision(ctx: CommandContext, args: string): Promise<void> {
       '',
       admin ? 'Принудительно: /vision on | /vision off | /vision auto' : 'Менять может только админ.',
     ]
-    await sendMessage(ctx.env, ctx.chatId, lines.join('\n'))
+    await sendMessage(ctx.env, ctx.target, lines.join('\n'))
     return
   }
 
   if (!admin) {
-    await sendMessage(ctx.env, ctx.chatId, '🔒 Переопределять возможности модели может только админ.')
+    await sendMessage(ctx.env, ctx.target, '🔒 Переопределять возможности модели может только админ.')
     return
   }
 
   if (arg === 'on' || arg === 'вкл') {
     await setVisionOverride(ctx.env, provider, model, true)
-    await sendMessage(ctx.env, ctx.chatId, `✅ Модель ${model} будет получать картинки.`)
+    await sendMessage(ctx.env, ctx.target, `✅ Модель ${model} будет получать картинки.`)
     return
   }
   if (arg === 'off' || arg === 'выкл') {
     await setVisionOverride(ctx.env, provider, model, false)
-    await sendMessage(ctx.env, ctx.chatId, `✅ Модель ${model} будет считаться текстовой.`)
+    await sendMessage(ctx.env, ctx.target, `✅ Модель ${model} будет считаться текстовой.`)
     return
   }
   if (arg === 'auto' || arg === 'авто') {
     await setVisionOverride(ctx.env, provider, model, null)
-    await sendMessage(ctx.env, ctx.chatId, '✅ Вернул автоматическое определение.')
+    await sendMessage(ctx.env, ctx.target, '✅ Вернул автоматическое определение.')
     return
   }
 
-  await sendMessage(ctx.env, ctx.chatId, 'Использование: /vision on | off | auto')
+  await sendMessage(ctx.env, ctx.target, 'Использование: /vision on | off | auto')
 }
 
 async function handleThinkBudget(ctx: CommandContext, args: string): Promise<void> {
@@ -674,7 +806,7 @@ async function handleThinkBudget(ctx: CommandContext, args: string): Promise<voi
   if (knob.kind === 'none') {
     await sendMessage(
       ctx.env,
-      ctx.chatId,
+      ctx.target,
       `У модели ${model || '—'} нет управляемых размышлений: ${knob.note ?? 'недоступно'}.`,
     )
     return
@@ -683,7 +815,7 @@ async function handleThinkBudget(ctx: CommandContext, args: string): Promise<voi
   if (knob.kind === 'effort') {
     await sendMessage(
       ctx.env,
-      ctx.chatId,
+      ctx.target,
       'Эта модель управляется уровнем (reasoning_effort), а не бюджетом токенов. /think low|medium|high',
     )
     return
@@ -699,7 +831,7 @@ async function handleThinkBudget(ctx: CommandContext, args: string): Promise<voi
   if (!arg) {
     await sendMessage(
       ctx.env,
-      ctx.chatId,
+      ctx.target,
       [
         '🧠 Бюджет размышлений по уровням:',
         '',
@@ -719,34 +851,34 @@ async function handleThinkBudget(ctx: CommandContext, args: string): Promise<voi
   }
 
   if (!admin) {
-    await sendMessage(ctx.env, ctx.chatId, '🔒 Менять бюджеты размышлений может только админ.')
+    await sendMessage(ctx.env, ctx.target, '🔒 Менять бюджеты размышлений может только админ.')
     return
   }
 
   if (arg === 'reset') {
     user.thinkBudgets = {}
     await saveUser(ctx.env, ctx.chatId, user)
-    await sendMessage(ctx.env, ctx.chatId, '✅ Бюджеты размышлений сброшены к значениям по умолчанию.')
+    await sendMessage(ctx.env, ctx.target, '✅ Бюджеты размышлений сброшены к значениям по умолчанию.')
     return
   }
 
   const [levelRaw, valueRaw] = arg.split(/\s+/)
   const level = levelRaw as 'low' | 'medium' | 'high'
   if (!['low', 'medium', 'high'].includes(level)) {
-    await sendMessage(ctx.env, ctx.chatId, 'Использование: /thinkbudget low|medium|high <токены>')
+    await sendMessage(ctx.env, ctx.target, 'Использование: /thinkbudget low|medium|high <токены>')
     return
   }
 
   const value = Number((valueRaw ?? '').replace(/[^\d]/g, ''))
   if (!Number.isFinite(value) || value < 256) {
-    await sendMessage(ctx.env, ctx.chatId, 'Использование: /thinkbudget low|medium|high <токены> (не меньше 256)')
+    await sendMessage(ctx.env, ctx.target, 'Использование: /thinkbudget low|medium|high <токены> (не меньше 256)')
     return
   }
 
   if (value > REASONING_BUDGET_MAX) {
     await sendMessage(
       ctx.env,
-      ctx.chatId,
+      ctx.target,
       `Предел ${formatNumber(REASONING_BUDGET_MAX)} токенов. Значение ${formatNumber(value)} не применено.`,
     )
     return
@@ -761,7 +893,7 @@ async function handleThinkBudget(ctx: CommandContext, args: string): Promise<voi
       ? `\n⚠️ Фактически будет ${formatNumber(eff)}: бюджет не может превышать /maxout минус запас.`
       : ''
 
-  await sendMessage(ctx.env, ctx.chatId, `✅ ${level}: ${formatNumber(value)} токенов на размышления.${note}`)
+  await sendMessage(ctx.env, ctx.target, `✅ ${level}: ${formatNumber(value)} токенов на размышления.${note}`)
 }
 
 async function handleLimitCommand(ctx: CommandContext, kind: 'maxout' | 'maxctx', args: string): Promise<void> {
@@ -789,14 +921,14 @@ async function handleLimitCommand(ctx: CommandContext, kind: 'maxout' | 'maxctx'
       lines.push(`История обрезается до этого объёма. По умолчанию ${formatNumber(admin ? ADMIN_DEFAULT_MAX_CTX : DEFAULT_MAX_CTX)}.`)
     }
     if (admin) lines.push('', `Изменить: /${kind} <число>`)
-    await sendMessage(ctx.env, ctx.chatId, lines.join('\n'))
+    await sendMessage(ctx.env, ctx.target, lines.join('\n'))
     return
   }
 
   if (!admin) {
     await sendMessage(
       ctx.env,
-      ctx.chatId,
+      ctx.target,
       `Менять ${label.toLowerCase()} может только админ. У вас ${formatNumber(current)} ${unit}.`,
     )
     return
@@ -804,14 +936,14 @@ async function handleLimitCommand(ctx: CommandContext, kind: 'maxout' | 'maxctx'
 
   const value = Number(arg.replace(/[^\d]/g, ''))
   if (!Number.isFinite(value) || value < 256) {
-    await sendMessage(ctx.env, ctx.chatId, `Использование: /${kind} <число> (не меньше 256)`)
+    await sendMessage(ctx.env, ctx.target, `Использование: /${kind} <число> (не меньше 256)`)
     return
   }
 
   if (value > ceiling) {
     await sendMessage(
       ctx.env,
-      ctx.chatId,
+      ctx.target,
       `Максимум ${formatNumber(ceiling)} ${unit}. Значение ${formatNumber(value)} не применено.`,
     )
     return
@@ -828,7 +960,7 @@ async function handleLimitCommand(ctx: CommandContext, kind: 'maxout' | 'maxctx'
 
   await sendMessage(
     ctx.env,
-    ctx.chatId,
+    ctx.target,
     `✅ ${label}: ${formatNumber(value)} ${unit}.${extra}`,
   )
 }
@@ -836,7 +968,7 @@ async function handleLimitCommand(ctx: CommandContext, kind: 'maxout' | 'maxctx'
 async function handleBig(ctx: CommandContext, args: string): Promise<void> {
   const admin = isAdmin(ctx.env, ctx.userId)
   if (!admin) {
-    await sendMessage(ctx.env, ctx.chatId, '🔒 Команда только для администратора бота.')
+    await sendMessage(ctx.env, ctx.target, '🔒 Команда только для администратора бота.')
     return
   }
 
@@ -846,7 +978,7 @@ async function handleBig(ctx: CommandContext, args: string): Promise<void> {
   if (!arg) {
     await sendMessage(
       ctx.env,
-      ctx.chatId,
+      ctx.target,
       [
         `Большие ответы без подтверждения: ${user.big ? 'включены' : 'выключены'}.`,
         '',
@@ -860,23 +992,23 @@ async function handleBig(ctx: CommandContext, args: string): Promise<void> {
   if (arg === 'on' || arg === 'вкл') {
     user.big = true
     await saveUser(ctx.env, ctx.chatId, user)
-    await sendMessage(ctx.env, ctx.chatId, '✅ Большие ответы идут без вопросов.')
+    await sendMessage(ctx.env, ctx.target, '✅ Большие ответы идут без вопросов.')
     return
   }
   if (arg === 'off' || arg === 'выкл') {
     user.big = false
     await saveUser(ctx.env, ctx.chatId, user)
-    await sendMessage(ctx.env, ctx.chatId, '⚠️ Большие ответы снова требуют подтверждения.')
+    await sendMessage(ctx.env, ctx.target, '⚠️ Большие ответы снова требуют подтверждения.')
     return
   }
 
-  await sendMessage(ctx.env, ctx.chatId, 'Использование: /big on | /big off')
+  await sendMessage(ctx.env, ctx.target, 'Использование: /big on | /big off')
 }
 
 async function handleContext(ctx: CommandContext): Promise<void> {
-  const { dialog } = await getCurrentDialog(ctx.env, ctx.chatId)
+  const { dialog } = await getDialogForTarget(ctx.env, ctx.chatId, ctx.threadId ?? 0)
   if (dialog.messages.length === 0) {
-    await sendMessage(ctx.env, ctx.chatId, `Диалог «${dialog.title}» пуст. Следующее сообщение начнёт его.`)
+    await sendMessage(ctx.env, ctx.target, `Диалог «${dialog.title}» пуст. Следующее сообщение начнёт его.`)
     return
   }
   const tail = dialog.messages
@@ -886,19 +1018,19 @@ async function handleContext(ctx: CommandContext): Promise<void> {
   const chars = dialog.messages.reduce((n, m) => n + m.content.length, 0)
   await sendMessage(
     ctx.env,
-    ctx.chatId,
+    ctx.target,
     `«${dialog.title}»: ${dialog.messages.length} сообщений (${chars} символов).\n\n${tail}`,
   )
 }
 
 async function handleSystem(ctx: CommandContext, args: string): Promise<void> {
-  const { dialog } = await getCurrentDialog(ctx.env, ctx.chatId)
+  const { dialog } = await getDialogForTarget(ctx.env, ctx.chatId, ctx.threadId ?? 0)
   const value = args.trim()
 
   if (!value) {
     await sendMessage(
       ctx.env,
-      ctx.chatId,
+      ctx.target,
       dialog.system
         ? `Системный промпт диалога «${dialog.title}»:\n\n${dialog.system}\n\nСбросить: /system -`
         : 'Системный промпт не задан. /system <текст> (действует только на текущий диалог)',
@@ -909,13 +1041,13 @@ async function handleSystem(ctx: CommandContext, args: string): Promise<void> {
   if (value === '-' || value.toLowerCase() === 'reset') {
     dialog.system = null
     await saveDialog(ctx.env, ctx.chatId, dialog)
-    await sendMessage(ctx.env, ctx.chatId, 'Системный промпт сброшен.')
+    await sendMessage(ctx.env, ctx.target, 'Системный промпт сброшен.')
     return
   }
 
   dialog.system = value.slice(0, 4000)
   await saveDialog(ctx.env, ctx.chatId, dialog)
-  await sendMessage(ctx.env, ctx.chatId, `✅ Системный промпт сохранён для диалога «${dialog.title}».`)
+  await sendMessage(ctx.env, ctx.target, `✅ Системный промпт сохранён для диалога «${dialog.title}».`)
 }
 
 /* ------------------------------ провайдеры ------------------------------ */
@@ -926,7 +1058,7 @@ async function showProviders(ctx: CommandContext): Promise<void> {
   const rows = Object.values(providers).map((p) => [
     { text: `${p.id === user.provider ? '✅ ' : ''}${p.label}`, callback_data: `pv:${p.id}` },
   ])
-  await sendMessage(ctx.env, ctx.chatId, 'Выберите провайдера:', { keyboard: { inline_keyboard: rows } })
+  await sendMessage(ctx.env, ctx.target, 'Выберите провайдера:', { keyboard: { inline_keyboard: rows } })
 }
 
 /* ------------------------------ модели ------------------------------ */
@@ -948,18 +1080,19 @@ async function loadModelIds(env: Env, provider: string, force = false): Promise<
 
 export async function showModels(
   env: Env,
-  chatId: number,
+  target: SendTarget,
   provider: string,
   page: number,
   filter?: string,
   editTo?: number,
 ): Promise<void> {
+  const chatId = target.chatId
   let all: string[]
   try {
     all = await loadModelIds(env, provider)
   } catch (e) {
     const hint = e instanceof Error && e.message === 'нет ключа' ? 'Сначала задайте ключ: /key <провайдер> <ключ>' : humanizeLlmError(e)
-    await sendMessage(env, chatId, `Не удалось получить список моделей.\n${hint}`)
+    await sendMessage(env, target, `Не удалось получить список моделей.\n${hint}`)
     return
   }
 
@@ -970,7 +1103,7 @@ export async function showModels(
     : all.filter(isChatModel)
 
   if (filtered.length === 0) {
-    await sendMessage(env, chatId, `По фильтру «${filter}» ничего не найдено. Всего моделей: ${all.length}.`)
+    await sendMessage(env, target, `По фильтру «${filter}» ничего не найдено. Всего моделей: ${all.length}.`)
     return
   }
 
@@ -1007,9 +1140,9 @@ export async function showModels(
   ].join('\n')
 
   if (editTo) {
-    await editMessage(env, chatId, editTo, text, { keyboard: { inline_keyboard: rows } })
+    await editMessage(env, target, editTo, text, { keyboard: { inline_keyboard: rows } })
   } else {
-    await sendMessage(env, chatId, text, { keyboard: { inline_keyboard: rows } })
+    await sendMessage(env, target, text, { keyboard: { inline_keyboard: rows } })
   }
 }
 
@@ -1026,45 +1159,45 @@ async function handleKey(ctx: CommandContext, args: string): Promise<void> {
       lines.push(`${p.label}: ${key ? `✅ ${maskKey(key)}` : '❌ нет'}`)
     }
     lines.push('', 'Задать: /key <провайдер> <ключ>', `Провайдеры: ${Object.keys(providers).join(', ')}`, 'Удалить: /key <провайдер> -')
-    await sendMessage(ctx.env, ctx.chatId, lines.join('\n'))
+    await sendMessage(ctx.env, ctx.target, lines.join('\n'))
     return
   }
 
   const provider = rawProvider.toLowerCase()
   const def = providers[provider]
   if (!def) {
-    await sendMessage(ctx.env, ctx.chatId, `Неизвестный провайдер. Доступны: ${Object.keys(providers).join(', ')}`)
+    await sendMessage(ctx.env, ctx.target, `Неизвестный провайдер. Доступны: ${Object.keys(providers).join(', ')}`)
     return
   }
 
   if (ctx.msg.chat.type !== 'private') {
-    await sendMessage(ctx.env, ctx.chatId, 'Ключи принимаю только в личке — в группе сообщение видят все.')
+    await sendMessage(ctx.env, ctx.target, 'Ключи принимаю только в личке — в группе сообщение видят все.')
     return
   }
 
   const value = rest.join(' ').trim()
   if (!value) {
     const key = await resolveApiKey(ctx.env, provider)
-    await sendMessage(ctx.env, ctx.chatId, key ? `Ключ ${def.label}: ✅ ${maskKey(key)}` : `Ключ ${def.label} не задан. /key ${provider} <ключ>`)
+    await sendMessage(ctx.env, ctx.target, key ? `Ключ ${def.label}: ✅ ${maskKey(key)}` : `Ключ ${def.label} не задан. /key ${provider} <ключ>`)
     return
   }
 
   // сообщение с ключом удаляем сразу, до любых ответов
-  await deleteMessage(ctx.env, ctx.chatId, ctx.msg.message_id)
+  await deleteMessage(ctx.env, ctx.target, ctx.msg.message_id)
 
   if (value === '-') {
     await deleteApiKey(ctx.env, provider)
-    await sendMessage(ctx.env, ctx.chatId, `Ключ ${def.label} удалён из KV.`)
+    await sendMessage(ctx.env, ctx.target, `Ключ ${def.label} удалён из KV.`)
     return
   }
 
   if (value.length < 10 || /\s/.test(value)) {
-    await sendMessage(ctx.env, ctx.chatId, 'Похоже на опечатку: ключ слишком короткий или содержит пробелы. Попробуйте ещё раз.')
+    await sendMessage(ctx.env, ctx.target, 'Похоже на опечатку: ключ слишком короткий или содержит пробелы. Попробуйте ещё раз.')
     return
   }
 
   await saveApiKey(ctx.env, provider, value)
-  await sendMessage(ctx.env, ctx.chatId, `🔐 Ключ ${def.label} сохранён (${maskKey(value)}) и зашифрован. Проверить: /ping ${provider}`)
+  await sendMessage(ctx.env, ctx.target, `🔐 Ключ ${def.label} сохранён (${maskKey(value)}) и зашифрован. Проверить: /ping ${provider}`)
 }
 
 /* ------------------------------ диагностика ------------------------------ */
@@ -1073,12 +1206,12 @@ async function handlePing(ctx: CommandContext, args: string): Promise<void> {
   const provider = (args.trim().toLowerCase() || (await providerOf(ctx)))
   const def = getProviders(ctx.env)[provider]
   if (!def) {
-    await sendMessage(ctx.env, ctx.chatId, `Неизвестный провайдер. Доступны: ${Object.keys(getProviders(ctx.env)).join(', ')}`)
+    await sendMessage(ctx.env, ctx.target, `Неизвестный провайдер. Доступны: ${Object.keys(getProviders(ctx.env)).join(', ')}`)
     return
   }
   const key = await resolveApiKey(ctx.env, provider)
   if (!key) {
-    await sendMessage(ctx.env, ctx.chatId, `Ключ ${def.label} не задан: /key ${provider} <ключ>`)
+    await sendMessage(ctx.env, ctx.target, `Ключ ${def.label} не задан: /key ${provider} <ключ>`)
     return
   }
 
@@ -1095,16 +1228,17 @@ async function handlePing(ctx: CommandContext, args: string): Promise<void> {
       Object.keys(res.vision).length > 0 ? `vision: ${withVision}` : '',
     ].filter(Boolean)
     const tail = notes.length > 0 ? ` · ${notes.join(' · ')}` : ''
-    await sendMessage(ctx.env, ctx.chatId, `✅ ${def.label} · ${ms} мс · моделей: ${chat.length}${tail}`)
+    await sendMessage(ctx.env, ctx.target, `✅ ${def.label} · ${ms} мс · моделей: ${chat.length}${tail}`)
   } catch (e) {
     const ms = Date.now() - t0
-    await sendMessage(ctx.env, ctx.chatId, `❌ ${def.label} · ${ms} мс\n${humanizeLlmError(e)}`)
+    await sendMessage(ctx.env, ctx.target, `❌ ${def.label} · ${ms} мс\n${humanizeLlmError(e)}`)
   }
 }
 
 /* ------------------------------ выбор из кнопок ------------------------------ */
 
-export async function applyProvider(env: Env, chatId: number, provider: string, messageId?: number): Promise<void> {
+export async function applyProvider(env: Env, target: SendTarget, provider: string, messageId?: number): Promise<void> {
+  const chatId = target.chatId
   const def = getProviders(env)[provider]
   if (!def) return
   const user = await loadUser(env, chatId)
@@ -1119,15 +1253,16 @@ export async function applyProvider(env: Env, chatId: number, provider: string, 
     'Модели этого провайдера — кнопкой ниже или /model.',
   ].join('\n')
   const keyboard = { inline_keyboard: [[{ text: '📋 Модели', callback_data: `pm:${provider}` }]] }
-  if (messageId) await editMessage(env, chatId, messageId, text, { keyboard })
-  else await sendMessage(env, chatId, text, { keyboard })
+  if (messageId) await editMessage(env, target, messageId, text, { keyboard })
+  else await sendMessage(env, target, text, { keyboard })
 }
 
-export async function applyModel(env: Env, chatId: number, provider: string, index: number, messageId?: number): Promise<void> {
+export async function applyModel(env: Env, target: SendTarget, provider: string, index: number, messageId?: number): Promise<void> {
+  const chatId = target.chatId
   const ids = await getModelCache(env, provider)
   const model = ids?.[index]
   if (!model) {
-    await sendMessage(env, chatId, 'Список моделей устарел. Откройте /model заново.')
+    await sendMessage(env, target, 'Список моделей устарел. Откройте /model заново.')
     return
   }
   const user = await loadUser(env, chatId)
@@ -1136,6 +1271,6 @@ export async function applyModel(env: Env, chatId: number, provider: string, ind
   await saveUser(env, chatId, user)
 
   const text = `✅ Модель: ${model}\nПровайдер: ${getProviders(env)[provider]?.label ?? provider}\n\nКонтекст сохранён. /new — новый диалог, /clear — очистить текущий.`
-  if (messageId) await editMessage(env, chatId, messageId, text, { keyboard: { inline_keyboard: [] } })
-  else await sendMessage(env, chatId, text)
+  if (messageId) await editMessage(env, target, messageId, text, { keyboard: { inline_keyboard: [] } })
+  else await sendMessage(env, target, text)
 }

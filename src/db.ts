@@ -26,6 +26,36 @@ const kVisionOverride = (provider: string, model: string) => `vision:${provider}
 /** D1 не любит гигантские батчи — режем по 50 стейтментов. */
 const BATCH_CHUNK = 50
 
+/**
+ * Таблица тем создаётся лениво: у токена деплоя нет D1:Edit, поэтому
+ * `wrangler d1 migrations apply --remote` может быть недоступен. Миграция
+ * 0002 идемпотентна и делает то же самое, так что оба пути безопасны.
+ */
+let forumSchemaReady: Promise<void> | null = null
+
+function ensureForumSchema(env: Env): Promise<void> {
+  if (!forumSchemaReady) {
+    forumSchemaReady = (async () => {
+      await env.DB.prepare(
+        `CREATE TABLE IF NOT EXISTS dialog_threads (
+           chat_id    INTEGER NOT NULL,
+           thread_id  INTEGER NOT NULL,
+           dialog_id  TEXT    NOT NULL UNIQUE REFERENCES dialogs(id) ON DELETE CASCADE,
+           created_at INTEGER NOT NULL,
+           PRIMARY KEY (chat_id, thread_id)
+         )`,
+      ).run()
+      await env.DB.prepare(
+        'CREATE INDEX IF NOT EXISTS idx_dialog_threads_dialog ON dialog_threads(dialog_id)',
+      ).run()
+    })().catch((e) => {
+      forumSchemaReady = null
+      throw e
+    })
+  }
+  return forumSchemaReady
+}
+
 export function newDialogId(): string {
   return `d${Date.now().toString(36)}${Math.random().toString(36).slice(2, 4)}`
 }
@@ -81,6 +111,7 @@ interface UserRow {
 
 interface DialogRow {
   id: string
+  thread_id: number | null
   title: string
   system: string | null
   recent_updates_json: string
@@ -136,6 +167,7 @@ function rowToDialog(row: DialogRow, messages: ChatMsg[]): Dialog {
   return {
     id: row.id,
     title: row.title,
+    threadId: row.thread_id ?? 0,
     system: row.system,
     messages,
     usage: {
@@ -173,6 +205,7 @@ function rowToMessage(row: MessageRow): ChatMsg {
 /* ------------------------------ пользователь ------------------------------ */
 
 export async function loadUser(env: Env, chatId: number): Promise<UserState> {
+  await ensureForumSchema(env)
   const row = await env.DB.prepare('SELECT * FROM users WHERE chat_id = ?')
     .bind(chatId)
     .first<UserRow>()
@@ -190,11 +223,20 @@ export async function loadUser(env: Env, chatId: number): Promise<UserState> {
 
 async function loadDialogMeta(env: Env, chatId: number): Promise<DialogMeta[]> {
   const res = await env.DB.prepare(
-    'SELECT id, title, created_at FROM dialogs WHERE chat_id = ? ORDER BY created_at DESC',
+    `SELECT d.id, d.title, COALESCE(t.thread_id, 0) AS thread_id, d.created_at
+       FROM dialogs d
+       LEFT JOIN dialog_threads t ON t.dialog_id = d.id
+      WHERE d.chat_id = ?
+      ORDER BY d.created_at DESC`,
   )
     .bind(chatId)
-    .all<{ id: string; title: string; created_at: number }>()
-  return (res.results ?? []).map((r) => ({ id: r.id, title: r.title, createdAt: r.created_at }))
+    .all<{ id: string; title: string; thread_id: number; created_at: number }>()
+  return (res.results ?? []).map((r) => ({
+    id: r.id,
+    title: r.title,
+    threadId: r.thread_id ?? 0,
+    createdAt: r.created_at,
+  }))
 }
 
 function userUpsert(env: Env, chatId: number, user: UserState): D1PreparedStatement {
@@ -239,15 +281,17 @@ export async function saveUser(env: Env, chatId: number, user: UserState): Promi
 /* ------------------------------ диалоги ------------------------------ */
 
 const DIALOG_SELECT = `
-  SELECT d.id, d.title, d.system, d.recent_updates_json, d.created_at, d.updated_at,
+  SELECT d.id, t.thread_id, d.title, d.system, d.recent_updates_json, d.created_at, d.updated_at,
          u.prompt AS usage_prompt, u.completion AS usage_completion,
          u.requests AS usage_requests, u.cached AS usage_cached,
          u.last_prompt, u.last_completion, u.last_cached, u.last_at
   FROM dialogs d
+  LEFT JOIN dialog_threads t ON t.dialog_id = d.id
   LEFT JOIN usage u ON u.dialog_id = d.id
 `
 
 export async function loadDialog(env: Env, chatId: number, id: string): Promise<Dialog | null> {
+  await ensureForumSchema(env)
   let row = await env.DB.prepare(`${DIALOG_SELECT} WHERE d.id = ? AND d.chat_id = ?`)
     .bind(id, chatId)
     .first<DialogRow>()
@@ -292,6 +336,14 @@ function dialogUpsert(env: Env, chatId: number, dialog: Dialog): D1PreparedState
     dialog.createdAt,
     dialog.updatedAt,
   )
+}
+
+function threadUpsert(env: Env, chatId: number, threadId: number, dialogId: string): D1PreparedStatement {
+  return env.DB.prepare(
+    `INSERT INTO dialog_threads (chat_id, thread_id, dialog_id, created_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(chat_id, thread_id) DO UPDATE SET dialog_id = excluded.dialog_id`,
+  ).bind(chatId, threadId, dialogId, Date.now())
 }
 
 function usageUpsert(env: Env, dialog: Dialog): D1PreparedStatement {
@@ -344,7 +396,11 @@ function messageInsert(env: Env, dialog: Dialog, msg: ChatMsg): D1PreparedStatem
   )
 }
 
-export async function saveDialog(env: Env, chatId: number, dialog: Dialog): Promise<void> {
+export async function saveDialog(
+  env: Env,
+  chatId: number,
+  dialog: Dialog,
+): Promise<void> {
   dialog.updatedAt = Date.now()
 
   const newMessages = dialog.messages.filter((m) => typeof m.id !== 'number' || m.id <= 0)
@@ -378,13 +434,20 @@ export async function saveDialog(env: Env, chatId: number, dialog: Dialog): Prom
   }
 }
 
-export async function createDialog(env: Env, chatId: number, title = 'Новый диалог'): Promise<Dialog> {
+export async function createDialog(
+  env: Env,
+  chatId: number,
+  title = 'Новый диалог',
+  threadId = 0,
+): Promise<Dialog> {
   const user = await loadUser(env, chatId)
   const dialog = emptyDialog(newDialogId(), title)
-  user.current = dialog.id
+  dialog.threadId = threadId
+  // В группе «текущий» не имеет смысла: диалог выбирается темой.
+  if (threadId === 0) user.current = dialog.id
   user.updatedAt = Date.now()
   user.dialogs = [
-    { id: dialog.id, title: dialog.title, createdAt: dialog.createdAt },
+    { id: dialog.id, title: dialog.title, threadId, createdAt: dialog.createdAt },
     ...user.dialogs.filter((d) => d.id !== dialog.id),
   ]
 
@@ -392,16 +455,50 @@ export async function createDialog(env: Env, chatId: number, title = 'Новый
     dialogUpsert(env, chatId, dialog),
     usageUpsert(env, dialog),
     userUpsert(env, chatId, user),
+    ...(threadId > 0 ? [threadUpsert(env, chatId, threadId, dialog.id)] : []),
   ])
   return dialog
 }
 
 /**
- * Текущий диалог, с созданием первого при необходимости.
- * Возвращает и настройки пользователя — они общие для всех диалогов.
+ * Диалог для конкретной цели. В личке — текущий диалог (как раньше),
+ * в форум-группе — диалог, привязанный к теме.
  */
-export async function getCurrentDialog(env: Env, chatId: number): Promise<{ user: UserState; dialog: Dialog }> {
+export async function getDialogForTarget(
+  env: Env,
+  chatId: number,
+  threadId = 0,
+  title = 'Мой диалог',
+): Promise<{ user: UserState; dialog: Dialog }> {
   const user = await loadUser(env, chatId)
+
+  if (threadId > 0) {
+    const existing = await env.DB.prepare(
+      'SELECT dialog_id FROM dialog_threads WHERE chat_id = ? AND thread_id = ?',
+    )
+      .bind(chatId, threadId)
+      .first<{ dialog_id: string }>()
+
+    if (existing) {
+      const dialog = await loadDialog(env, chatId, existing.dialog_id)
+      if (dialog) return { user, dialog }
+    }
+
+    const dialog = emptyDialog(newDialogId(), title)
+    dialog.threadId = threadId
+    user.updatedAt = Date.now()
+    user.dialogs = [
+      { id: dialog.id, title: dialog.title, threadId, createdAt: dialog.createdAt },
+      ...user.dialogs.filter((d) => d.id !== dialog.id),
+    ]
+    await env.DB.batch([
+      dialogUpsert(env, chatId, dialog),
+      usageUpsert(env, dialog),
+      userUpsert(env, chatId, user),
+      threadUpsert(env, chatId, threadId, dialog.id),
+    ])
+    return { user, dialog }
+  }
 
   if (user.current) {
     const dialog = await loadDialog(env, chatId, user.current)
@@ -409,11 +506,12 @@ export async function getCurrentDialog(env: Env, chatId: number): Promise<{ user
   }
 
   // current пуст или диалог удалён — создаём новый
-  const dialog = emptyDialog(newDialogId(), 'Мой диалог')
+  const dialog = emptyDialog(newDialogId(), title)
+  dialog.threadId = 0
   user.current = dialog.id
   user.updatedAt = Date.now()
   user.dialogs = [
-    { id: dialog.id, title: dialog.title, createdAt: dialog.createdAt },
+    { id: dialog.id, title: dialog.title, threadId: 0, createdAt: dialog.createdAt },
     ...user.dialogs.filter((d) => d.id !== dialog.id),
   ]
   await env.DB.batch([
@@ -422,6 +520,14 @@ export async function getCurrentDialog(env: Env, chatId: number): Promise<{ user
     userUpsert(env, chatId, user),
   ])
   return { user, dialog }
+}
+
+/**
+ * Текущий диалог, с созданием первого при необходимости.
+ * Возвращает и настройки пользователя — они общие для всех диалогов.
+ */
+export async function getCurrentDialog(env: Env, chatId: number): Promise<{ user: UserState; dialog: Dialog }> {
+  return getDialogForTarget(env, chatId, 0)
 }
 
 export async function switchDialog(env: Env, chatId: number, id: string): Promise<Dialog | null> {
@@ -445,6 +551,7 @@ export async function deleteDialog(env: Env, chatId: number, id: string): Promis
   await env.DB.batch([
     env.DB.prepare('DELETE FROM messages WHERE dialog_id = ?').bind(id),
     env.DB.prepare('DELETE FROM usage WHERE dialog_id = ?').bind(id),
+    env.DB.prepare('DELETE FROM dialog_threads WHERE dialog_id = ?').bind(id),
     env.DB.prepare('DELETE FROM dialogs WHERE id = ? AND chat_id = ?').bind(id, chatId),
     userUpsert(env, chatId, user),
   ])
@@ -465,6 +572,7 @@ export async function renameDialog(env: Env, chatId: number, id: string, title: 
 export async function listDialogs(
   env: Env,
   chatId: number,
+  threadId?: number,
 ): Promise<{ user: UserState; items: Array<{ meta: DialogMeta; dialog: Dialog | null; current: boolean }> }> {
   const user = await loadUser(env, chatId)
 
@@ -491,8 +599,14 @@ export async function listDialogs(
   const items = rows
     .map((row) => {
       const dialog = rowToDialog(row, byDialog.get(row.id) ?? [])
-      const meta: DialogMeta = { id: row.id, title: row.title, createdAt: row.created_at }
-      return { meta, dialog, current: row.id === user.current }
+      const meta: DialogMeta = {
+        id: row.id,
+        title: row.title,
+        threadId: row.thread_id ?? 0,
+        createdAt: row.created_at,
+      }
+      const current = threadId !== undefined ? row.thread_id === threadId : row.id === user.current
+      return { meta, dialog, current }
     })
     .sort((a, b) => b.dialog.updatedAt - a.dialog.updatedAt)
 

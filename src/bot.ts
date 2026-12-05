@@ -1,4 +1,5 @@
 import type { ChatMsg, Env, TgCallbackQuery, TgMessage, TgUpdate, TgUser, ThinkLevel } from './types'
+import { runnerKey, targetOf, threadIdOf } from './target'
 import {
   answerCallback,
   deleteMessage,
@@ -13,7 +14,7 @@ import { showHelp } from './help'
 import { getProviders } from './providers'
 import { resolveLimits, charsForTokens } from './limits'
 import {
-  getCurrentDialog,
+  getDialogForTarget,
   loadUser,
   modelSupportsVision,
   resolveApiKey,
@@ -52,12 +53,15 @@ export async function handleUpdate(update: TgUpdate, env: Env): Promise<void> {
 
   if (!from || !chatId) return
 
+  const threadId = threadIdOf(msg ?? cb?.message)
+
   if (!(await isAllowed(env, from))) {
-    await handleStranger(update, env, from, chatId)
+    // В группе не шумим заявками: их видят все участники.
+    if (chatId > 0) await handleStranger(update, env, from, chatId)
     return
   }
 
-  const key = String(chatId)
+  const key = runnerKey(chatId, threadId)
   const prev = inflight.get(key) ?? Promise.resolve()
   const task = prev.then(() => route(update, env)).catch((e) => console.error('route failed', e))
   inflight.set(key, task)
@@ -136,7 +140,38 @@ const IMAGE_MIME = /^image\/(jpeg|png|webp|gif|heic)$/i
 async function handleMessage(update: TgUpdate, msg: TgMessage, env: Env): Promise<void> {
   const chatId = msg.chat.id
   const userId = msg.from?.id ?? 0
+  const threadId = threadIdOf(msg)
+  const target = targetOf(chatId, threadId)
+  const isGroup = msg.chat.type === 'group' || msg.chat.type === 'supergroup'
   const text = (msg.text ?? '').trim()
+
+  // Сервисные сообщения форума и пины не являются запросами.
+  if (
+    msg.forum_topic_created ||
+    msg.forum_topic_closed ||
+    msg.forum_topic_edited ||
+    msg.forum_topic_reopened ||
+    msg.pinned_message
+  ) {
+    return
+  }
+
+  // General — управляющая комната. Медиа и обычный текст сюда не принимаем:
+  // иначе ответы смешаются в одной ленте и потеряют привязку к теме.
+  if (isGroup && !threadId && !text.startsWith('/')) {
+    await sendMessage(
+      env,
+      target,
+      [
+        '🗂 Это General — здесь только управление.',
+        'Создайте тему под диалог: `/new <название>`',
+        '',
+        'Список тем: /chats · справка: /help',
+      ].join('\n'),
+      { keyboard: { inline_keyboard: [[{ text: '🆕 Новая тема', callback_data: 'dg:new' }]] } },
+    )
+    return
+  }
 
   // Картинка: photo (Telegram уже сжал) или документ с image/*
   const photo = msg.photo?.[msg.photo.length - 1]
@@ -166,7 +201,7 @@ async function handleMessage(update: TgUpdate, msg: TgMessage, env: Env): Promis
   if (!text) {
     await sendMessage(
       env,
-      chatId,
+      target,
       `Пока понимаю текст, картинки, файлы и голосовые.\n\n${SUPPORTED_LIST}`,
     )
     return
@@ -174,10 +209,15 @@ async function handleMessage(update: TgUpdate, msg: TgMessage, env: Env): Promis
 
   const cmd = /^\/([A-Za-z0-9_]+)(?:@\w+)?(?:\s+([\s\S]*))?$/.exec(text)
   if (cmd) {
-    await handleCommand({ env, msg, chatId, userId }, cmd[1]!.toLowerCase(), cmd[2] ?? '')
+    await handleCommand(
+      { env, msg, chatId, userId, threadId, target, isGroup },
+      cmd[1]!.toLowerCase(),
+      cmd[2] ?? '',
+    )
     return
   }
 
+  // General уже отсечён выше; сюда попадают только темы и личка.
   await chat(update, msg, text, env)
 }
 
@@ -195,13 +235,15 @@ async function handleImage(
 ): Promise<void> {
   const chatId = msg.chat.id
   const userId = msg.from?.id ?? 0
-  const { user, dialog } = await getCurrentDialog(env, chatId)
+  const threadId = threadIdOf(msg)
+  const target = targetOf(chatId, threadId)
+  const { user, dialog } = await getDialogForTarget(env, chatId, threadId ?? 0)
 
   if ((dialog.recentUpdateIds ?? []).includes(update.update_id)) return
 
   const def = getProviders(env)[user.provider]
   if (!def) {
-    await sendMessage(env, chatId, 'Провайдер не настроен. Откройте /provider.')
+    await sendMessage(env, target, 'Провайдер не настроен. Откройте /provider.')
     return
   }
 
@@ -221,26 +263,26 @@ async function handleImage(
         ? 'Выберите одну из них: /model'
         : 'Переключитесь на провайдера с vision-моделями: /provider',
     ]
-    await sendMessage(env, chatId, lines.join('\n'))
+    await sendMessage(env, target, lines.join('\n'))
     return
   }
 
   const apiKey = await resolveApiKey(env, user.provider)
   if (!apiKey) {
-    await sendMessage(env, chatId, `Ключ ${def.label} не задан.\n/key ${user.provider} <ключ>`)
+    await sendMessage(env, target, `Ключ ${def.label} не задан.\n/key ${user.provider} <ключ>`)
     return
   }
 
   const downloaded = await downloadTelegramFile(env, fileId)
   if ('error' in downloaded) {
-    await sendMessage(env, chatId, `Не удалось получить изображение: ${downloaded.error}`)
+    await sendMessage(env, target, `Не удалось получить изображение: ${downloaded.error}`)
     return
   }
 
   if (!downloaded.mime.startsWith('image/')) {
     await sendMessage(
       env,
-      chatId,
+      target,
       [
         '🖼 Не удалось распознать формат файла — отправляю как изображение не могу.',
         '',
@@ -255,11 +297,12 @@ async function handleImage(
   const admin = isAdmin(env, userId)
   const limits = resolveLimits(env, user, admin)
 
-  const stub = env.RUNNER.get(env.RUNNER.idFromName(String(chatId)))
+  const stub = env.RUNNER.get(env.RUNNER.idFromName(runnerKey(chatId, threadId)))
   const res = await stub.fetch('https://runner/enqueue', {
     method: 'POST',
     body: JSON.stringify({
       chatId,
+      threadId,
       userId,
       updateId: update.update_id,
       dialogId: dialog.id,
@@ -279,25 +322,27 @@ async function handleImage(
   })
 
   if (!res.ok) {
-    await sendMessage(env, chatId, '⏳ Очередь заполнена — дождитесь окончания текущего ответа.')
+    await sendMessage(env, target, '⏳ Очередь заполнена — дождитесь окончания текущего ответа.')
     return
   }
   const body = (await res.json()) as { duplicate?: boolean }
   if (body.duplicate) return
 
-  await sendTyping(env, chatId)
+  await sendTyping(env, target)
 }
 
 async function chat(update: TgUpdate, msg: TgMessage, text: string, env: Env): Promise<void> {
   const chatId = msg.chat.id
-  const { dialog } = await getCurrentDialog(env, chatId)
+  const threadId = threadIdOf(msg)
+  const target = targetOf(chatId, threadId)
+  const { dialog } = await getDialogForTarget(env, chatId, threadId ?? 0)
 
   // Telegram повторяет апдейт, если не получил 200 — второй раз не отвечаем.
   // Сравниваем с окном последних id, а не с максимумом: id не монотонны.
   if ((dialog.recentUpdateIds ?? []).includes(update.update_id)) return
 
   if (text.length > 8000) {
-    await sendMessage(env, chatId, 'Слишком длинное сообщение, сократите до 8000 символов.')
+    await sendMessage(env, target, 'Слишком длинное сообщение, сократите до 8000 символов.')
     return
   }
 
@@ -316,23 +361,25 @@ async function enqueueText(
 ): Promise<void> {
   const chatId = msg.chat.id
   const userId = msg.from?.id ?? 0
-  const { user, dialog } = await getCurrentDialog(env, chatId)
+  const threadId = threadIdOf(msg)
+  const target = targetOf(chatId, threadId)
+  const { user, dialog } = await getDialogForTarget(env, chatId, threadId ?? 0)
 
   const def = getProviders(env)[user.provider]
   if (!def) {
-    await sendMessage(env, chatId, 'Провайдер не настроен. Откройте /provider.')
+    await sendMessage(env, target, 'Провайдер не настроен. Откройте /provider.')
     return
   }
 
   const apiKey = await resolveApiKey(env, user.provider)
   if (!apiKey) {
-    await sendMessage(env, chatId, `Ключ ${def.label} не задан.\n/key ${user.provider} <ключ>`)
+    await sendMessage(env, target, `Ключ ${def.label} не задан.\n/key ${user.provider} <ключ>`)
     return
   }
 
   const model = user.models[user.provider] || def.defaultModel
   if (!model) {
-    await sendMessage(env, chatId, 'Модель не выбрана: /model')
+    await sendMessage(env, target, 'Модель не выбрана: /model')
     return
   }
 
@@ -344,6 +391,7 @@ async function enqueueText(
 
   const input = {
     chatId,
+    threadId,
     userId,
     updateId: update.update_id,
     dialogId: dialog.id,
@@ -360,21 +408,21 @@ async function enqueueText(
   }
 
   // 200 OK уходит сразу: генерация идёт в Durable Object, сколько потребуется
-  const stub = env.RUNNER.get(env.RUNNER.idFromName(String(chatId)))
+  const stub = env.RUNNER.get(env.RUNNER.idFromName(runnerKey(chatId, threadId)))
   const res = await stub.fetch('https://runner/enqueue', {
     method: 'POST',
     body: JSON.stringify(input),
   })
 
   if (!res.ok) {
-    await sendMessage(env, chatId, '⏳ Очередь заполнена — дождитесь окончания текущего ответа.')
+    await sendMessage(env, target, '⏳ Очередь заполнена — дождитесь окончания текущего ответа.')
     return
   }
 
   const body = (await res.json()) as { duplicate?: boolean }
   if (body.duplicate) return
 
-  await sendTyping(env, chatId)
+  await sendTyping(env, target)
 }
 
 /**
@@ -388,10 +436,12 @@ async function handleVoice(
   fileId: string,
 ): Promise<void> {
   const chatId = msg.chat.id
-  const { dialog } = await getCurrentDialog(env, chatId)
+  const threadId = threadIdOf(msg)
+  const target = targetOf(chatId, threadId)
+  const { dialog } = await getDialogForTarget(env, chatId, threadId ?? 0)
   if ((dialog.recentUpdateIds ?? []).includes(update.update_id)) return
 
-  await sendTyping(env, chatId)
+  await sendTyping(env, target)
 
   try {
     const result = await transcribeAudio(env, fileId, (e, id) => downloadRaw(e, id, 20 * 1024 * 1024))
@@ -399,11 +449,11 @@ async function handleVoice(
     const caption = (msg.caption ?? '').trim()
     const text = caption ? `${result.text}\n\n(просьба к расшифровке: ${caption})` : result.text
 
-    await sendMessage(env, chatId, `🎤 *Расшифровка* (${(result.ms / 1000).toFixed(1)} с):\n\n${result.text}`)
+    await sendMessage(env, target, `🎤 *Расшифровка* (${(result.ms / 1000).toFixed(1)} с):\n\n${result.text}`)
     await enqueueText(update, msg, env, text)
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e)
-    await sendMessage(env, chatId, `🎤 Не удалось расшифровать: ${message}`)
+    await sendMessage(env, target, `🎤 Не удалось расшифровать: ${message}`)
   }
 }
 
@@ -412,10 +462,12 @@ async function handleVoice(
  */
 async function handleFile(update: TgUpdate, msg: TgMessage, env: Env): Promise<void> {
   const chatId = msg.chat.id
+  const threadId = threadIdOf(msg)
+  const target = targetOf(chatId, threadId)
   const doc = msg.document
   if (!doc) return
 
-  const { dialog } = await getCurrentDialog(env, chatId)
+  const { dialog } = await getDialogForTarget(env, chatId, threadId ?? 0)
   if ((dialog.recentUpdateIds ?? []).includes(update.update_id)) return
 
   const profile = classifyFile(doc.file_name ?? '', doc.mime_type ?? '')
@@ -423,7 +475,7 @@ async function handleFile(update: TgUpdate, msg: TgMessage, env: Env): Promise<v
   if (profile.kind === 'unsupported') {
     await sendMessage(
       env,
-      chatId,
+      target,
       [
         `📎 Файл «${doc.file_name ?? 'без имени'}» — ${profile.label}.`,
         profile.reason ?? 'этот формат не поддерживаю',
@@ -437,11 +489,11 @@ async function handleFile(update: TgUpdate, msg: TgMessage, env: Env): Promise<v
     return
   }
 
-  await sendTyping(env, chatId)
+  await sendTyping(env, target)
 
   const download = await downloadRaw(env, doc.file_id, 20 * 1024 * 1024)
   if ('error' in download) {
-    await sendMessage(env, chatId, `📎 Не удалось скачать файл: ${download.error}`)
+    await sendMessage(env, target, `📎 Не удалось скачать файл: ${download.error}`)
     return
   }
 
@@ -460,7 +512,7 @@ async function handleFile(update: TgUpdate, msg: TgMessage, env: Env): Promise<v
     const caption = (msg.caption ?? '').trim()
     const question = caption || 'Разбери содержимое файла: о чём он и что в нём главное.'
 
-    await sendMessage(env, chatId, header)
+    await sendMessage(env, target, header)
     await enqueueText(
       update,
       msg,
@@ -475,7 +527,7 @@ async function handleFile(update: TgUpdate, msg: TgMessage, env: Env): Promise<v
     )
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e)
-    await sendMessage(env, chatId, `📎 ${message}\n\n${SUPPORTED_LIST}`)
+    await sendMessage(env, target, `📎 ${message}\n\n${SUPPORTED_LIST}`)
   }
 }
 
@@ -499,13 +551,16 @@ async function handleCallback(cb: TgCallbackQuery, env: Env): Promise<void> {
   const chatId = cb.message?.chat.id
   if (!chatId) return
 
+  const threadId = threadIdOf(cb.message)
+  const target = targetOf(chatId, threadId)
+  const isGroup = cb.message?.chat.type === 'group' || cb.message?.chat.type === 'supergroup'
   const [action, provider, arg] = (cb.data ?? '').split(':')
   const messageId = cb.message?.message_id
 
   // справка по разделам
   if (action === 'hp') {
     await answerCallback(env, cb.id)
-    await showHelp(env, chatId, cb.from.id, provider, messageId)
+    await showHelp(env, target, cb.from.id, provider, messageId)
     return
   }
 
@@ -513,11 +568,11 @@ async function handleCallback(cb: TgCallbackQuery, env: Env): Promise<void> {
   if (action === 'cn') {
     const jobId = provider
     if (jobId) {
-      const stub = env.RUNNER.get(env.RUNNER.idFromName(String(chatId)))
+      const stub = env.RUNNER.get(env.RUNNER.idFromName(runnerKey(chatId, threadId)))
       await stub.fetch('https://runner/cancel', { method: 'POST', body: JSON.stringify({ jobId }) })
     }
     await answerCallback(env, cb.id, 'Останавливаю…')
-    if (messageId) await editMessage(env, chatId, messageId, '⏹ Останавливаю…', { plain: true })
+    if (messageId) await editMessage(env, target, messageId, '⏹ Останавливаю…', { plain: true })
     return
   }
 
@@ -531,7 +586,7 @@ async function handleCallback(cb: TgCallbackQuery, env: Env): Promise<void> {
       await saveUser(env, chatId, user)
     }
     if (jobId) {
-      const stub = env.RUNNER.get(env.RUNNER.idFromName(String(chatId)))
+      const stub = env.RUNNER.get(env.RUNNER.idFromName(runnerKey(chatId, threadId)))
       await stub.fetch('https://runner/confirm', {
         method: 'POST',
         body: JSON.stringify({ jobId, always: mode === 'always' }),
@@ -540,7 +595,7 @@ async function handleCallback(cb: TgCallbackQuery, env: Env): Promise<void> {
     await answerCallback(env, cb.id, mode === 'always' ? 'Больше без вопросов' : 'Продолжаю')
     if (messageId) {
       const text = mode === 'always' ? '✅ Разрешено всегда (/big on). Генерирую…' : '🚀 Генерирую…'
-      await editMessage(env, chatId, messageId, text, { plain: true })
+      await editMessage(env, target, messageId, text, { plain: true })
     }
     return
   }
@@ -562,7 +617,7 @@ async function handleCallback(cb: TgCallbackQuery, env: Env): Promise<void> {
     if (messageId) {
       const who = entry?.username ? `@${entry.username}` : entry?.firstName || String(userId)
       const head = action === 'ap' ? '✅ Доступ открыт' : '❌ Отклонено'
-      await editMessage(env, chatId, messageId, `${head}: ${who} (${userId})`, {
+      await editMessage(env, target, messageId, `${head}: ${who} (${userId})`, {
         keyboard: { inline_keyboard: [] },
       })
     }
@@ -575,23 +630,23 @@ async function handleCallback(cb: TgCallbackQuery, env: Env): Promise<void> {
     case 'dg':
       if (provider === 'sw' && arg) await switchByCallback(env, chatId, arg, messageId)
       else if (provider === 'del' && arg) await deleteDialogByCallback(env, chatId, arg, messageId)
-      else if (provider === 'new') await handleCommand({ env, msg: cb.message!, chatId, userId: cb.from.id }, 'new', '')
-      else if (provider === 'list') await showChats(env, chatId, messageId)
+      else if (provider === 'new') await handleCommand({ env, msg: cb.message!, chatId, userId: cb.from.id, threadId, target, isGroup }, 'new', '')
+      else if (provider === 'list') await showChats(env, target, messageId)
       return
     case 'pv':
-      if (provider) await applyProvider(env, chatId, provider, messageId)
+      if (provider) await applyProvider(env, target, provider, messageId)
       return
     case 'pm':
-      if (provider) await showModels(env, chatId, provider, 0, undefined, messageId)
+      if (provider) await showModels(env, target, provider, 0, undefined, messageId)
       return
     case 'ml':
-      if (provider) await showModels(env, chatId, provider, Number(arg) || 0, undefined, messageId)
+      if (provider) await showModels(env, target, provider, Number(arg) || 0, undefined, messageId)
       return
     case 'ms':
-      if (provider) await applyModel(env, chatId, provider, Number(arg) || 0, messageId)
+      if (provider) await applyModel(env, target, provider, Number(arg) || 0, messageId)
       return
     case 'del':
-      if (messageId) await deleteMessage(env, chatId, messageId)
+      if (messageId) await deleteMessage(env, target, messageId)
       return
   }
 }
