@@ -155,12 +155,23 @@ https://tg-llm-bot.<ваш-поддомен>.workers.dev/setup?secret=<WEBHOOK_S
 
 - Account → Workers Scripts → Edit
 - Account → Workers KV Storage → Edit
-- Account → D1 → Edit
 - Account → Account Settings → Read
 
-После этого каждый push в `main` будет проверять типы, применять миграции D1 и
-деплоить. Для шага миграций в CI токену нужен именно `D1 → Edit`; без него
-`wrangler d1 migrations apply --remote` вернёт 403.
+`D1 → Edit` для деплоя не нужен, но понадобится вашему локальному OAuth-входу
+или отдельному токену для ручных миграций.
+
+После этого каждый push в `main` будет проверять типы и деплоить.
+
+Миграции D1 в CI не применяются автоматически: у токена деплоя нет права
+`D1 → Edit`. Схему применяйте вручную перед деплоем, если менялись файлы в
+`migrations/`:
+
+```bash
+npx wrangler d1 migrations apply tg-llm-bot --remote
+```
+
+Если хотите автоматизировать это в CI, добавьте отдельный секрет с токеном,
+у которого есть `D1 → Edit`, и шаг `wrangler d1 migrations apply` перед деплоем.
 
 ### Типичная ошибка CI
 
