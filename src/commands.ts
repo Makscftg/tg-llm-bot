@@ -30,6 +30,7 @@ import {
   getCurrentDialog,
   getModelCache,
   getModelCacheFull,
+  hasStoredApiKey,
   listDialogs,
   loadDialog,
   loadUser,
@@ -46,7 +47,7 @@ import {
   saveUser,
   switchDialog,
   titleFrom,
-} from './store'
+} from './db'
 
 export const BOT_COMMANDS = [
   { command: 'start', description: 'Начать заново' },
@@ -467,7 +468,7 @@ async function handleStatus(ctx: CommandContext): Promise<void> {
   const { items } = await listDialogs(ctx.env, ctx.chatId)
   const def = getProviders(ctx.env)[user.provider]
   const envKey = def ? ctx.env[def.keyEnv] : undefined
-  const kvKey = (await ctx.env.STATE.get(`key:${user.provider}`)) ? true : false
+  const kvKey = await hasStoredApiKey(ctx.env, user.provider)
   const admin = adminId(ctx.env)
   const limits = resolveLimits(ctx.env, user, isAdmin(ctx.env, ctx.userId))
   const chars = dialog.messages.reduce((n, m) => n + m.content.length, 0)

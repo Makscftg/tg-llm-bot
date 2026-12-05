@@ -10,7 +10,7 @@ import {
   modelSupportsVision,
   resolveApiKey,
   visionModels,
-} from './store'
+} from './db'
 import { completeChat, humanizeLlmError } from './llm'
 import { TEST_IMAGE } from './testimage'
 import { normalizeImageDataUrl } from './tg'

@@ -2,7 +2,7 @@ import type { Env } from './types'
 import { editMessage, sendMessage } from './tg'
 import { getProviders } from './providers'
 import { isAdmin } from './access'
-import { getCurrentDialog } from './store'
+import { getCurrentDialog } from './db'
 import { thinkLabel, type ThinkLevel } from './reasoning'
 
 /**

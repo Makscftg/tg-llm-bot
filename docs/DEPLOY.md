@@ -23,11 +23,34 @@ npx wrangler login          # вход в Cloudflare в браузере
 
 ## 2. Хранилище
 
+Основное состояние — D1, кэши и картинки — KV.
+
+```bash
+# D1: пользователи, диалоги, сообщения, токены, доступ
+npx wrangler d1 create tg-llm-bot
+```
+
+Wrangler выведет `database_id`. Вставьте его в `wrangler.toml`:
+
+```toml
+[[d1_databases]]
+binding = "DB"
+database_name = "tg-llm-bot"
+database_id = "вставьте_id_сюда"
+migrations_dir = "migrations"
+```
+
+Примените схему:
+
+```bash
+npx wrangler d1 migrations apply tg-llm-bot --remote
+```
+
+KV нужен для кэша моделей, антиспама, кэшей поиска и картинок:
+
 ```bash
 npx wrangler kv namespace create STATE
 ```
-
-Wrangler выведет `id = "..."`. Вставьте его в `wrangler.toml`:
 
 ```toml
 [[kv_namespaces]]
@@ -40,6 +63,9 @@ Durable Objects (очередь и лимитер) создаются автом
 
 Биндинг Workers AI (`[ai] binding = "AI"`) нужен для расшифровки голоса и
 включён в `wrangler.toml`. Он работает на бесплатном плане; ключ не требуется.
+
+R2 не используется: для его включения Cloudflare требует платёжный метод даже
+на free tier. Картинки лежат в KV (`img:<chat>:<id>`, TTL 7 дней).
 
 ## 3. Секреты
 
@@ -129,9 +155,12 @@ https://tg-llm-bot.<ваш-поддомен>.workers.dev/setup?secret=<WEBHOOK_S
 
 - Account → Workers Scripts → Edit
 - Account → Workers KV Storage → Edit
+- Account → D1 → Edit
 - Account → Account Settings → Read
 
-После этого каждый push в `main` будет проверять типы и деплоить.
+После этого каждый push в `main` будет проверять типы, применять миграции D1 и
+деплоить. Для шага миграций в CI токену нужен именно `D1 → Edit`; без него
+`wrangler d1 migrations apply --remote` вернёт 403.
 
 ### Типичная ошибка CI
 
@@ -159,13 +188,14 @@ GITHUB_TOKEN=<gh-токен> node scripts/gh-secret.mjs CLOUDFLARE_API_TOKEN <cf
 ```
 
 Права токена: Account → Workers Scripts → Edit, Account → Workers KV
-Storage → Edit, Account → Account Settings → Read.
+Storage → Edit, Account → D1 → Edit, Account → Account Settings → Read.
 
 ## Локальная разработка
 
 ```bash
 cp .dev.vars.example .dev.vars
 # заполнить TELEGRAM_BOT_TOKEN, WEBHOOK_SECRET, ключи
+npx wrangler d1 migrations apply tg-llm-bot --local
 npm run dev
 ```
 
@@ -185,7 +215,7 @@ curl -X POST http://localhost:8787/webhook \
 
 | Запрос | Что показывает |
 |---|---|
-| `/debug/state?chat=<id>` | провайдер, модель, зрение, лимиты, диалог |
+| `/debug/state?chat=<id>` | провайдер, модель, зрение, лимиты, диалог (читает D1) |
 | `/debug/provider?provider=nvidia` | доступность API из воркера, статус, cf-ray |
 | `/debug/vision?provider=nvidia` | полный круг: картинка → модель → ответ |
 | `/debug/runner?chat=<id>` | очередь генерации |
@@ -194,13 +224,43 @@ curl -X POST http://localhost:8787/webhook \
 curl "https://tg-llm-bot.<sub>.workers.dev/debug/state?secret=$WH&chat=12345"
 ```
 
-## Известное ограничение: KV eventually consistent
+## Бэкап
 
-Запись в KV может быть видна не сразу (до 60 секунд). Практические следствия:
-смена модели/провайдера применяется с задержкой в секунды, а чтение напрямую
-через `wrangler kv key get` иногда показывает устаревшее значение. Внутри бота
-это не мешает: одна и та же «комната» Durable Object обслуживает чат
-последовательно.
+Перед удалением старых KV-ключей и перед рискованными миграциями:
+
+```bash
+# схема + данные D1 в SQL
+npx wrangler d1 export tg-llm-bot --remote --output "backup-d1-$(date +%F).sql"
+
+# восстановление (осторожно: перезапишет данные)
+npx wrangler d1 execute tg-llm-bot --remote --file="backup-d1-2026-12-05.sql"
+```
+
+KV-снимок делается из Dashboard (Workers KV → STATE) или через API: выгрузите
+ключи `user:`, `dlg:`, `chat:`, `access:`, `key:`, `vision:` в JSON и сохраните
+вне репозитория. После проверки D1 эти ключи можно удалить; `models:`, `rl:*`,
+`ws:`, `wp:` и `img:` остаются рабочими.
+
+## Миграция KV → D1
+
+Первое обращение к чату переносит его из KV в D1 и ставит отметку в
+`kv_migrations`; повторно данные не импортируются. Проверка:
+
+```bash
+# те же provider/model/thinking/limits/dialog, что были в KV
+curl ".../debug/state?secret=$WH&chat=<admin_id>"
+curl ".../debug/runner?secret=$WH&chat=<admin_id>"
+```
+
+Если после деплоя ошибка D1 — откатите Worker (`npx wrangler rollback`), KV ещё
+на месте. Удаляйте KV-ключи только после успешной проверки истории, лимитов,
+размышлений и картинок.
+
+## Согласованность
+
+D1 строго консистентна, поэтому смена модели/диалога видна сразу. KV остаётся
+только для кэшей и антиспама: там допустима задержка до 60 секунд, на поведение
+чата это не влияет.
 
 ## Поиск в интернете (необязательно)
 

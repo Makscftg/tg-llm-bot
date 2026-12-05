@@ -1,5 +1,7 @@
 export interface Env {
-  /** KV namespace: состояние чатов, ключи, кэш моделей */
+  /** D1: пользователи, диалоги, сообщения, расход токенов, доступ */
+  DB: D1Database
+  /** KV: кэш моделей, антиспам и эфемерные кэши; картинки (img:*) */
   STATE: KVNamespace
 
   TELEGRAM_BOT_TOKEN: string
@@ -105,6 +107,8 @@ export interface TgUpdate {
 export type Role = 'user' | 'assistant'
 
 export interface ChatMsg {
+  /** id строки в messages (D1). Заполняется при чтении; у нового сообщения нет. */
+  id?: number
   role: Role
   content: string
   ts: number
@@ -116,6 +120,8 @@ export interface UsageTotals {
   prompt: number
   completion: number
   requests: number
+  /** Суммарно кэшированных входных токенов (может отсутствовать в старых записях) */
+  cached?: number
 }
 
 /** Уровень «размышлений» модели */

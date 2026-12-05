@@ -1,24 +1,15 @@
 import type { Env, TgUser } from './types'
 import { sendMessage } from './tg'
+import { deleteAccess, listAllAccess, loadAccess, saveAccess, type StoredAccess } from './db'
 
 export type AccessStatus = 'pending' | 'approved' | 'rejected'
 
-export interface AccessEntry {
-  userId: number
-  status: AccessStatus
-  at: number
-  username?: string
-  firstName?: string
-  chatId?: number
-}
+export type AccessEntry = StoredAccess
 
-const kAccess = (id: number | string) => `access:${id}`
 const kGlobal = (hour: string) => `rl:g:${hour}`
 
 /** Лимиты против спама заявками */
 export const MAX_REQUESTS_PER_HOUR = 8
-const PENDING_TTL = 60 * 60 * 24 * 7
-const REJECTED_TTL = 60 * 60 * 24 * 30
 
 /* ------------------------------ админ ------------------------------ */
 
@@ -57,19 +48,11 @@ export function adminConfigured(env: Env): boolean {
 /* ------------------------------ доступ ------------------------------ */
 
 export async function getAccess(env: Env, userId: number): Promise<AccessEntry | null> {
-  const raw = await env.STATE.get(kAccess(userId))
-  if (!raw) return null
-  try {
-    return JSON.parse(raw) as AccessEntry
-  } catch {
-    return null
-  }
+  return loadAccess(env, userId)
 }
 
 async function putAccess(env: Env, entry: AccessEntry): Promise<void> {
-  const ttl =
-    entry.status === 'pending' ? PENDING_TTL : entry.status === 'rejected' ? REJECTED_TTL : undefined
-  await env.STATE.put(kAccess(entry.userId), JSON.stringify(entry), ttl ? { expirationTtl: ttl } : {})
+  await saveAccess(env, entry)
 }
 
 function staticAllowed(env: Env, userId: number): boolean {
@@ -221,25 +204,10 @@ export async function rejectUser(env: Env, userId: number): Promise<AccessEntry 
 }
 
 export async function removeUser(env: Env, userId: number): Promise<void> {
-  await env.STATE.delete(kAccess(userId))
+  await deleteAccess(env, userId)
 }
 
 export async function listAccess(env: Env, status?: AccessStatus): Promise<AccessEntry[]> {
-  const out: AccessEntry[] = []
-  let cursor: string | undefined
-  do {
-    const page = await env.STATE.list({ prefix: 'access:', cursor })
-    for (const key of page.keys) {
-      const raw = await env.STATE.get(key.name)
-      if (!raw) continue
-      try {
-        const entry = JSON.parse(raw) as AccessEntry
-        if (!status || entry.status === status) out.push(entry)
-      } catch {
-        /* битая запись — пропускаем */
-      }
-    }
-    cursor = page.list_complete ? undefined : page.cursor
-  } while (cursor)
-  return out.sort((a, b) => b.at - a.at)
+  const rows = await listAllAccess(env)
+  return rows.filter((entry) => !status || entry.status === status).sort((a, b) => b.at - a.at)
 }

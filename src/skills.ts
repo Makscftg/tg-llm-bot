@@ -1,5 +1,5 @@
 import type { Env, ToolSpec } from './types'
-import { loadUser } from './store'
+import { loadUser } from './db'
 import { fetchPage } from './webtools'
 import { extractReadable, clipText } from './extract'
 import { searchWeb, wikiSearch } from './websearch'

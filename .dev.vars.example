@@ -8,7 +8,7 @@ TELEGRAM_BOT_TOKEN=123456789:AA...
 # Она же передаётся Telegram как secret_token и проверяется в заголовке вебхука.
 WEBHOOK_SECRET=
 
-# Мастер-ключ для шифрования API-ключей в KV: openssl rand -base64 32
+# Мастер-ключ для шифрования API-ключей в D1: openssl rand -base64 32
 # Если не задан — выводится из TELEGRAM_BOT_TOKEN (хуже, но работать будет).
 MASTER_KEY=
 
@@ -24,6 +24,7 @@ PACKET_API_KEY=
 NVIDIA_API_KEY=
 
 # Переопределение базовых URL (безопасно оставить пустыми)
+# TELEGRAM_API_BASE=http://127.0.0.1:8787  # локальный мок Bot API
 PACKET_BASE_URL=https://api.packet.ai/v1
 NVIDIA_BASE_URL=https://integrate.api.nvidia.com/v1
 

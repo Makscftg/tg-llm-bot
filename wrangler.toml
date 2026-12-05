@@ -1,5 +1,6 @@
 # Cloudflare Workers, free plan.
-# После `wrangler kv namespace create STATE` подставьте выданный id ниже.
+# D1 — основное состояние, KV — кэши, антиспам и картинки.
+# id базы и namespace подставляются при развёртывании (см. docs/DEPLOY.md).
 
 name = "tg-llm-bot"
 main = "src/index.ts"
@@ -49,6 +50,15 @@ class_name = "Limiter"
 tag = "v1"
 new_sqlite_classes = ["ChatRunner", "Limiter"]
 
+# KV остаётся для кэша моделей (models:*), антиспама (rl:*),
+# эфемерных кэшей поиска/страниц (ws:*, wp:*) и картинок (img:*).
 [[kv_namespaces]]
 binding = "STATE"
 id = "a5ab4a0946624c8ca4c839496ac0ad42"
+
+# Основное состояние: пользователи, диалоги, сообщения, расход токенов, доступ.
+[[d1_databases]]
+binding = "DB"
+database_name = "tg-llm-bot"
+database_id = "5557238d-af56-490e-af9b-ca051fa33fcb"
+migrations_dir = "migrations"
