@@ -25,6 +25,8 @@ export interface Env {
   ADMIN_USERNAME?: string
   DEFAULT_PROVIDER?: string
   LLM_TIMEOUT_MS?: string
+  /** Часовой пояс для меток времени в промпте (IANA, напр. Europe/Moscow) */
+  BOT_TZ?: string
 
   GOOGLE_CSE_KEY?: string
   GOOGLE_CSE_CX?: string
@@ -122,7 +124,10 @@ export interface ChatMsg {
   id?: number
   role: Role
   content: string
+  /** Технический ключ сортировки: время сохранения записи в диалог */
   ts: number
+  /** Реальное время отправки вопроса пользователем (для ответов не задаётся) */
+  sentAt?: number
   /** id картинок в KV (img:<chat>:<id>) — сами данные в диалоге не хранятся */
   images?: string[]
 }

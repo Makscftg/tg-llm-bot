@@ -17,6 +17,7 @@ import { reasoningParams, type ThinkBudgets } from './reasoning'
 import { charsForTokens } from './limits'
 import { findSkill, toolSpecs, WEB_SYSTEM_HINT } from './skills'
 import { limiterInterval } from './limiter'
+import { currentPrefix, historyPrefix, timeHint } from './timefmt'
 
 /**
  * Один сегмент — один запрос к модели. Сегменты нужны по двум причинам:
@@ -89,6 +90,8 @@ export interface Job {
   updateId: number
   dialogId: string
   text: string
+  /** Реальное время отправки вопроса (unix ms), из msg.date Telegram */
+  sentAt?: number
   /** Картинки текущего сообщения (id в KV) */
   images?: string[]
   /** Снимок истории диалога на момент постановки в очередь */
@@ -137,6 +140,8 @@ export interface EnqueueInput {
   updateId: number
   dialogId: string
   text: string
+  /** Реальное время отправки вопроса (unix ms), из msg.date Telegram */
+  sentAt?: number
   /** Картинки текущего сообщения (id в KV) */
   images?: string[]
   /** Снимок истории диалога на момент постановки в очередь */
@@ -237,6 +242,7 @@ export class ChatRunner {
       updateId: input.updateId,
       dialogId: input.dialogId,
       text: input.text,
+      sentAt: input.sentAt,
       images: input.images,
       history: input.history,
       web: input.web,
@@ -859,30 +865,48 @@ export class ChatRunner {
   private async buildMessages(job: Job, system: string | null): Promise<ApiMessage[]> {
     const messages: ApiMessage[] = []
 
-    const base = system ? `${system}\n\n${WEB_SYSTEM_HINT}` : job.web ? WEB_SYSTEM_HINT : ''
-    if (base) messages.push({ role: 'system', content: base })
+    // Текущее время в начало не кладём: системный промпт должен оставаться
+    // стабильным, иначе провайдер не кеширует его префикс. Расшифровка меток
+    // статическая, а фактическое «сейчас» — в последнем сообщении.
+    const base = [system, system || job.web ? WEB_SYSTEM_HINT : '', timeHint(this.env)]
+      .filter(Boolean)
+      .join('\n\n')
+    messages.push({ role: 'system', content: base })
 
     const withImages = job.history.filter((m) => m.role === 'user' && (m.images?.length ?? 0) > 0)
     const keep = new Set(withImages.slice(-MAX_IMAGE_MESSAGES).map((m) => m.ts))
 
+    // Паузу показываем только между вопросами пользователя: именно она
+    // означает «сколько человек отсутствовал».
+    let prevUserAt: number | null = null
+
     for (const m of job.history) {
+      const at = m.sentAt ?? m.ts
+      const gap = m.role === 'user' && prevUserAt !== null ? at - prevUserAt : null
+      if (m.role === 'user') prevUserAt = at
+      const stamped = `${historyPrefix(at, this.env, gap)} ${m.content}`
+
       if (m.role === 'user' && (m.images?.length ?? 0) > 0) {
         if (!keep.has(m.ts)) {
-          messages.push({ role: 'user', content: `${m.content}\n\n[изображение больше не передаётся]` })
+          messages.push({ role: 'user', content: `${stamped}\n\n[изображение больше не передаётся]` })
           continue
         }
-        const parts = await this.loadImageParts(job.chatId, m.images!, m.content)
+        const parts = await this.loadImageParts(job.chatId, m.images!, stamped)
         messages.push({ role: 'user', content: parts })
         continue
       }
-      messages.push({ role: m.role, content: m.content })
+      messages.push({ role: m.role, content: stamped })
     }
 
+    const sentAt = job.sentAt ?? Date.now()
+    const gap = prevUserAt !== null ? sentAt - prevUserAt : null
+    const prefix = currentPrefix(sentAt, Date.now(), this.env, gap)
+
     if (job.images?.length) {
-      const parts = await this.loadImageParts(job.chatId, job.images, job.text)
+      const parts = await this.loadImageParts(job.chatId, job.images, `${prefix} ${job.text}`)
       messages.push({ role: 'user', content: parts })
     } else {
-      messages.push({ role: 'user', content: job.text })
+      messages.push({ role: 'user', content: `${prefix} ${job.text}` })
     }
 
     if (job.textSoFar.length > 0) {
@@ -1027,6 +1051,9 @@ export class ChatRunner {
       role: 'user',
       content: job.text,
       ts: now,
+      // Время ответа Telegram, а не сохранения: иначе паузы между вопросами
+      // считались бы с задержкой на генерацию.
+      sentAt: job.sentAt ?? now,
       ...(job.images?.length ? { images: job.images } : {}),
     })
     dialog.messages.push({ role: 'assistant', content: answer, ts: now })

@@ -27,15 +27,16 @@ const kVisionOverride = (provider: string, model: string) => `vision:${provider}
 const BATCH_CHUNK = 50
 
 /**
- * Таблица тем создаётся лениво: у токена деплоя нет D1:Edit, поэтому
- * `wrangler d1 migrations apply --remote` может быть недоступен. Миграция
- * 0002 идемпотентна и делает то же самое, так что оба пути безопасны.
+ * Схема создаётся лениво: у токена деплоя нет D1:Edit, поэтому
+ * `wrangler d1 migrations apply --remote` может быть недоступен.
+ * 0002 идемпотентна, а 0003 (ALTER TABLE) здесь продублирована с проверкой
+ * колонки через PRAGMA: повторный ALTER упал бы, поэтому спрашиваем схему.
  */
-let forumSchemaReady: Promise<void> | null = null
+let schemaReady: Promise<void> | null = null
 
-function ensureForumSchema(env: Env): Promise<void> {
-  if (!forumSchemaReady) {
-    forumSchemaReady = (async () => {
+function ensureSchema(env: Env): Promise<void> {
+  if (!schemaReady) {
+    schemaReady = (async () => {
       await env.DB.prepare(
         `CREATE TABLE IF NOT EXISTS dialog_threads (
            chat_id    INTEGER NOT NULL,
@@ -48,12 +49,17 @@ function ensureForumSchema(env: Env): Promise<void> {
       await env.DB.prepare(
         'CREATE INDEX IF NOT EXISTS idx_dialog_threads_dialog ON dialog_threads(dialog_id)',
       ).run()
+      // ALTER TABLE не поддерживает IF NOT EXISTS — проверяем колонку сами.
+      const cols = await env.DB.prepare('PRAGMA table_info(messages)').all<{ name: string }>()
+      if (!(cols.results ?? []).some((c) => c.name === 'sent_at')) {
+        await env.DB.prepare('ALTER TABLE messages ADD COLUMN sent_at INTEGER').run()
+      }
     })().catch((e) => {
-      forumSchemaReady = null
+      schemaReady = null
       throw e
     })
   }
-  return forumSchemaReady
+  return schemaReady
 }
 
 export function newDialogId(): string {
@@ -133,6 +139,7 @@ interface MessageRow {
   content: string
   images_json: string | null
   ts: number
+  sent_at: number | null
 }
 
 function parseJson<T>(raw: string | null | undefined, fallback: T): T {
@@ -198,6 +205,7 @@ function rowToMessage(row: MessageRow): ChatMsg {
     role: row.role === 'assistant' ? 'assistant' : 'user',
     content: row.content,
     ts: row.ts,
+    ...(row.sent_at ? { sentAt: row.sent_at } : {}),
     ...(images && images.length > 0 ? { images } : {}),
   }
 }
@@ -205,7 +213,7 @@ function rowToMessage(row: MessageRow): ChatMsg {
 /* ------------------------------ пользователь ------------------------------ */
 
 export async function loadUser(env: Env, chatId: number): Promise<UserState> {
-  await ensureForumSchema(env)
+  await ensureSchema(env)
   const row = await env.DB.prepare('SELECT * FROM users WHERE chat_id = ?')
     .bind(chatId)
     .first<UserRow>()
@@ -291,7 +299,7 @@ const DIALOG_SELECT = `
 `
 
 export async function loadDialog(env: Env, chatId: number, id: string): Promise<Dialog | null> {
-  await ensureForumSchema(env)
+  await ensureSchema(env)
   let row = await env.DB.prepare(`${DIALOG_SELECT} WHERE d.id = ? AND d.chat_id = ?`)
     .bind(id, chatId)
     .first<DialogRow>()
@@ -306,7 +314,7 @@ export async function loadDialog(env: Env, chatId: number, id: string): Promise<
   if (!row) return null
 
   const msgs = await env.DB.prepare(
-    'SELECT id, role, content, images_json, ts FROM messages WHERE dialog_id = ? ORDER BY ts, id',
+    'SELECT id, role, content, images_json, ts, sent_at FROM messages WHERE dialog_id = ? ORDER BY ts, id',
   )
     .bind(id)
     .all<MessageRow>()
@@ -386,13 +394,14 @@ function usageUpsert(env: Env, dialog: Dialog): D1PreparedStatement {
 
 function messageInsert(env: Env, dialog: Dialog, msg: ChatMsg): D1PreparedStatement {
   return env.DB.prepare(
-    'INSERT INTO messages (dialog_id, role, content, images_json, ts) VALUES (?, ?, ?, ?, ?)',
+    'INSERT INTO messages (dialog_id, role, content, images_json, ts, sent_at) VALUES (?, ?, ?, ?, ?, ?)',
   ).bind(
     dialog.id,
     msg.role,
     msg.content,
     msg.images && msg.images.length > 0 ? JSON.stringify(msg.images) : null,
     msg.ts,
+    msg.sentAt ?? null,
   )
 }
 
@@ -582,7 +591,7 @@ export async function listDialogs(
   const rows = dialogsRes.results ?? []
 
   const msgsRes = await env.DB.prepare(
-    `SELECT m.dialog_id, m.id, m.role, m.content, m.images_json, m.ts
+    `SELECT m.dialog_id, m.id, m.role, m.content, m.images_json, m.ts, m.sent_at
      FROM messages m JOIN dialogs d ON d.id = m.dialog_id
      WHERE d.chat_id = ? ORDER BY m.dialog_id, m.ts, m.id`,
   )
@@ -828,13 +837,14 @@ async function migrateChat(env: Env, chatId: number): Promise<boolean> {
     for (const msg of dedupeMessages(dialog.messages ?? [])) {
       messageStmts.push(
         env.DB.prepare(
-          'INSERT OR IGNORE INTO messages (dialog_id, role, content, images_json, ts) VALUES (?, ?, ?, ?, ?)',
+          'INSERT OR IGNORE INTO messages (dialog_id, role, content, images_json, ts, sent_at) VALUES (?, ?, ?, ?, ?, ?)',
         ).bind(
           dialog.id,
           msg.role,
           msg.content,
           msg.images && msg.images.length > 0 ? JSON.stringify(msg.images) : null,
           msg.ts,
+          msg.sentAt ?? null,
         ),
       )
       messageCount++
