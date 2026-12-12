@@ -54,7 +54,7 @@ Queues — платная функция Workers. DO + alarm закрывают 
 | `users` | `chat_id` PK, провайдер, `models_json`, `current_dialog`, `thinking`, `max_out`, `max_ctx`, `big`, `web`, `think_budgets_json`, `created_at`, `updated_at` |
 | `dialogs` | `id` PK, `chat_id`, название, системный промпт, `archived`, `recent_updates_json`, `created_at`, `updated_at` |
 | `dialog_threads` | `(chat_id, thread_id)` PK → `dialog_id`; один топик = один диалог, личные диалоги сюда не попадают |
-| `messages` | `id` AUTOINCREMENT, `dialog_id`, `role`, `content`, `images_json`, `ts`; индекс `(dialog_id, ts, id)` |
+| `messages` | `id` AUTOINCREMENT, `dialog_id`, `role`, `content`, `images_json`, `ts`, `sent_at`; индекс `(dialog_id, ts, id)` |
 | `usage` | `dialog_id` PK, `prompt`, `completion`, `requests`, `cached`, `last_*`, `last_at` |
 | `access` | `user_id` PK, статус заявки, время, имя/username, chat_id |
 | `api_keys` | провайдер → AES-GCM `{iv, ct}` |
